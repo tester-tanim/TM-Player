@@ -34,6 +34,9 @@
       "icons/icon.png",
       "icons/icon.icns"
     ],
-    "resources": ["../mpv-dev/libmpv-2.dll", "resources/yt-dlp.exe"]
+    "resources": {
+      "../mpv-dev/libmpv-2.dll": "libmpv-2.dll",
+      "resources/yt-dlp.exe": "resources/yt-dlp.exe"
+    }
   }
 }
