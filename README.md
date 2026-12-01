@@ -1,52 +1,67 @@
 # TM Player
 
-Tauri 2 + React + TypeScript + Tailwind media player using libmpv, with local
-media playback and YouTube URL streaming.
+> A modern Windows media player for local video, audio, and YouTube links.
 
-The player uses a frameless dark library header and a translucent playback HUD
-with seek, ±10-second skip, play/pause, volume, mute, and fullscreen controls.
-Its visual direction takes high-level inspiration from
-[VLC Reborn](https://github.com/shahaayush265/vlcreborn), with this app's UI
+Built with **Tauri 2**, **React**, **TypeScript**, and **Rust**, TM Player uses
+libmpv for playback in a lightweight desktop app.
+
+## Highlights
+
+| | Feature | Details |
+|---|---|---|
+| ▶️ | **Video and audio** | Play local media with libmpv. Seek, skip ±10 seconds, adjust volume, mute, and use fullscreen controls. |
+| 🌐 | **YouTube** | Open public HTTPS video and Shorts links. The bundled yt-dlp resolves streams for playback in libmpv. |
+| 🎨 | **Themes** | Choose Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Your choice is saved between sessions. |
+| 🖼️ | **Adaptive color** | Album-art Adaptive uses available cover art or a YouTube thumbnail, with a teal fallback when artwork is unavailable. |
+| 📴 | **Offline-friendly** | Local media playback does not require an internet connection. YouTube playback does. |
+
+The interface combines a frameless library header with a translucent playback
+HUD. Its visual direction takes high-level inspiration from
+[VLC Reborn](https://github.com/shahaayush265/vlcreborn); TM Player's UI is
 implemented independently.
 
-Choose between **Nothing Signature**, **Material Theme**, **Charcoal Accent**,
-**Glassmorphism**, **Neon / Synthwave**, **Minimal Light**, and
-**Album-art Adaptive** from the settings panel. The selected appearance is
-remembered between sessions. Album-art Adaptive samples embedded/external audio
-cover art with libmpv, or a YouTube thumbnail with yt-dlp; when no artwork is
-available it uses a teal fallback accent.
+## Windows development
 
-## Windows setup
+### Prerequisites
 
-1. Install Visual Studio 2022 Build Tools with the **Desktop development with C++** workload.
-2. Download the matching 64-bit libmpv development build and copy `libmpv-2.dll` next to `TM Player.exe`:
-   - https://sourceforge.net/projects/mpv-player-windows/
-   - Official mpv builds: https://mpv.io/installation/
-3. Run:
+- Node.js and npm
+- Rust stable with the `x86_64-pc-windows-msvc` toolchain
+- Visual Studio 2022 Build Tools with **Desktop development with C++**
 
-   ```powershell
-   npm install
-   npm run tauri:dev
-   ```
+The repository includes the native libmpv files and yt-dlp used by the app.
+You do not need to install yt-dlp separately.
 
-`npm run tauri:build` names the app executable `TM Player.exe`. When Windows
-installers are built, it also creates exact-name copies while retaining
-Tauri's versioned artifacts:
+### Run the app
 
-- `src-tauri\target\release\bundle\nsis\TM Player.EXE` (NSIS installer)
-- `src-tauri\target\release\bundle\msi\TM Player.MSI` (MSI installer)
+```powershell
+npm install
+npm run tauri:dev
+```
 
-The Tauri bundler downloads the NSIS and WiX build tools when needed, so a
-separate system-wide install is not required. Allow network access during the
-first installer build.
+### Build installers
 
-The playback timeline shows elapsed and total time. Drag its slider and release
-to seek to a position; the displayed time follows playback.
+```powershell
+npm run tauri:build
+```
 
-Use the **YouTube** button to paste a public HTTPS video or Shorts URL. The app
-resolves it with the bundled [yt-dlp 2026.11.23 Windows release](https://github.com/yt-dlp/yt-dlp).
-The Windows installer includes `yt-dlp.exe` with the app, so users do not need
-to install yt-dlp separately. TM Player plays the returned video and audio
-streams through libmpv, including YouTube formats that separate the two tracks.
-It selects video up to 1080p where available; quality depends on the formats
-YouTube makes available for that video.
+The build produces both installer formats:
+
+| Format | Default output directory |
+|---|---|
+| NSIS installer (`.exe`) | `src-tauri/target/release/bundle/nsis/` |
+| MSI installer (`.msi`) | `src-tauri/target/release/bundle/msi/` |
+
+Tauri names each installer with the app version and architecture. If
+`CARGO_TARGET_DIR` is set, replace `src-tauri/target` in these paths with the
+configured directory.
+
+The first installer build may download the NSIS and WiX bundling tools. Allow
+network access for that initial build.
+
+## YouTube playback
+
+Use the **YouTube** button to open a public HTTPS video or Shorts URL. The app
+uses the bundled
+[yt-dlp Windows release](https://github.com/yt-dlp/yt-dlp) to resolve streams,
+then plays them through libmpv. Video is selected up to 1080p when available;
+the actual quality depends on the formats offered for that video.
