@@ -52,8 +52,12 @@ the installer is launched.
 One-time repository setup:
 
 1. Keep the updater private key generated for this app in a secure backup
-   outside the repository. Never commit it. The matching public key is already
-   configured in `src-tauri/tauri.conf.json`.
+   outside the repository. It is at
+   `%USERPROFILE%\.tauri\tm-player-updater.key` on the machine where it was
+   generated. Never commit or share it. Do not generate a replacement: the
+   matching public key is already configured in `src-tauri/tauri.conf.json`,
+   and replacing the key would prevent existing installations from accepting
+   future updates.
 2. In the GitHub repository, add an Actions secret named
    `TAURI_SIGNING_PRIVATE_KEY` containing the complete private-key file
    contents. Add `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` only if the key has a
@@ -61,21 +65,43 @@ One-time repository setup:
 3. Ensure Actions are enabled and the workflow has permission to create
    releases (`contents: write`).
 
-To publish a stable release, commit and push the changes, create an annotated
-version tag, then push it:
+To copy the existing key to the clipboard without printing it in the terminal,
+run this in PowerShell, then paste it into the GitHub Actions secret:
 
 ```powershell
-git tag -a v1.2.0 -m "TM Player 1.2.0"
-git push origin v1.2.0
+$keyPath = Join-Path $env:USERPROFILE ".tauri\tm-player-updater.key"
+if (-not (Test-Path $keyPath)) { throw "Updater key not found: $keyPath" }
+Get-Content -Raw $keyPath | Set-Clipboard
 ```
+
+To publish a release:
+
+1. Review `git status`, commit the intended changes, and push the commit to
+   `master`. A normal branch push does not publish an update.
+2. Use a new stable semantic-version tag. The current app version is `0.1.0`;
+   `v0.2.0` is a suitable next version for these new features. For future
+   releases, increment the minor version for features and the patch version for
+   fixes.
+3. Confirm the tag is unused, then create and push it:
+
+   ```powershell
+   git tag --list v0.2.0
+   git tag -a v0.2.0 -m "TM Player 0.2.0"
+   git push origin v0.2.0
+   ```
 
 The tag-triggered workflow validates the tag, synchronizes `package.json`,
 `package-lock.json`, `src-tauri/Cargo.toml`, and `src-tauri/Cargo.lock`, runs the
 frontend build and Rust tests, builds a signed Windows NSIS updater, prepares a
 draft GitHub Release with generated notes, uploads `latest.json` and
-`SHA256SUMS.txt`, then publishes the release only after all assets are ready.
-Do not reuse or move a published version tag. Prerelease tags are rejected by
-the workflow's version validation.
+`SHA256SUMS.txt`, then publishes only after all assets are ready. Monitor the
+run in the repository's **Actions** tab. If it fails, fix the cause and rerun
+the workflow for that tag; never move or reuse a published version tag.
+Prerelease tags are rejected.
+
+Users on versions built before the updater was added must install this first
+updater-enabled release manually. Once they have installed it, future stable
+releases can be detected and installed in-app.
 
 The updater signature protects package integrity and authenticity. Windows
 Authenticode signing and publisher-name pinning are not configured; they
