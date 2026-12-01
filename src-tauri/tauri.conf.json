@@ -29,20 +29,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": true,
     "icon": [
       "icons/icon.ico",
       "icons/icon.png",
       "icons/icon.icns"
     ],
     "resources": ["../mpv-dev/libmpv-2.dll", "resources/yt-dlp.exe"]
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVDREJBMkI0RUNDMzVFOTMKUldTVFhzUHN0S0xiWEV5Tmw0bmlxdDNHS1V4RmdkSmVBeW4rMjJuekVNZTg1OTJtQnhQVjRvamIK",
-      "endpoints": [
-        "https://github.com/tester-tanim/TM-Player/releases/latest/download/latest.json"
-      ]
-    }
   }
 }

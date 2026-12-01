@@ -3,8 +3,6 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { check, type Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
 
 type PlaybackState = {
   position: number;
@@ -26,7 +24,6 @@ type Theme =
 type SettingsSection = "appearance" | "shortcuts" | "about";
 
 const THEME_STORAGE_KEY = "tm-player-theme";
-const UPDATE_CHECK_STORAGE_KEY = "tm-player-auto-update-check";
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
@@ -126,13 +123,6 @@ export default function App() {
   });
   const [appVersion, setAppVersion] = useState("0.1.0");
   const [aboutStatus, setAboutStatus] = useState("");
-  const [updateStatus, setUpdateStatus] = useState("");
-  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
-  const [updateChecking, setUpdateChecking] = useState(false);
-  const [updateInstalling, setUpdateInstalling] = useState(false);
-  const [autoUpdateCheck, setAutoUpdateCheck] = useState(
-    () => window.localStorage.getItem(UPDATE_CHECK_STORAGE_KEY) !== "false",
-  );
   const [adaptiveAccent, setAdaptiveAccent] = useState("#72d6c6");
   const [adaptiveStatus, setAdaptiveStatus] = useState("");
   const [artworkCaptureVersion, setArtworkCaptureVersion] = useState(0);
@@ -190,57 +180,6 @@ export default function App() {
       active = false;
     };
   }, []);
-
-  async function checkForUpdates() {
-    if (!isTauri()) {
-      setUpdateStatus("Updates are available in the installed desktop app.");
-      return;
-    }
-
-    setUpdateChecking(true);
-    setUpdateStatus("Checking for updates…");
-    try {
-      const update = await check();
-      if (update) {
-        setAvailableUpdate(update);
-        setUpdateStatus(`Version ${update.version} is available`);
-      } else {
-        setAvailableUpdate(null);
-        setUpdateStatus(`Up to date · checked ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
-      }
-    } catch (reason) {
-      setAvailableUpdate(null);
-      setUpdateStatus(`Could not check for updates: ${String(reason)}`);
-    } finally {
-      setUpdateChecking(false);
-    }
-  }
-
-  async function installAvailableUpdate() {
-    if (!availableUpdate) return;
-
-    setUpdateInstalling(true);
-    setUpdateStatus(`Downloading TM Player ${availableUpdate.version}…`);
-    try {
-      await availableUpdate.downloadAndInstall();
-      setUpdateStatus("Update installed. Restarting…");
-      await relaunch();
-    } catch (reason) {
-      setUpdateStatus(`Could not install the update: ${String(reason)}`);
-      setUpdateInstalling(false);
-    }
-  }
-
-  useEffect(() => {
-    if (!isTauri() || !autoUpdateCheck) return;
-
-    void checkForUpdates();
-    const timer = window.setInterval(() => {
-      void checkForUpdates();
-    }, 6 * 60 * 60 * 1000);
-
-    return () => window.clearInterval(timer);
-  }, [autoUpdateCheck]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -452,12 +391,6 @@ export default function App() {
     } catch (reason) {
       setAboutStatus(`Could not copy version information: ${String(reason)}`);
     }
-  }
-
-  function setAutoUpdateChecks(enabled: boolean) {
-    setAutoUpdateCheck(enabled);
-    window.localStorage.setItem(UPDATE_CHECK_STORAGE_KEY, String(enabled));
-    if (enabled) void checkForUpdates();
   }
 
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
@@ -677,48 +610,6 @@ export default function App() {
                         </div>
                         <p>Windows · libmpv media engine</p>
                       </div>
-                    </div>
-
-                    <div className="settings-section-heading">Updates</div>
-                    <div className="about-update-row">
-                      <span
-                        className={`update-status-indicator ${availableUpdate ? "available" : ""}`}
-                        aria-hidden="true"
-                      >
-                        {availableUpdate ? "↓" : "✓"}
-                      </span>
-                      <span className="about-update-status" role="status">
-                        {updateStatus || "No update check has been performed"}
-                      </span>
-                      <button
-                        className="about-secondary-button"
-                        disabled={updateChecking || updateInstalling}
-                        onClick={() => void (availableUpdate ? installAvailableUpdate() : checkForUpdates())}
-                      >
-                        {updateInstalling
-                          ? "Installing..."
-                          : updateChecking
-                            ? "Checking..."
-                            : availableUpdate
-                              ? "Download and install"
-                              : "Check for updates"}
-                      </button>
-                    </div>
-                    <div className="about-auto-update">
-                      <div>
-                        <strong>Check for updates automatically</strong>
-                        <p>At startup and every 6 hours, TM Player checks its public release feed. No media or usage data is sent.</p>
-                      </div>
-                      <button
-                        className={`settings-toggle ${autoUpdateCheck ? "on" : ""}`}
-                        type="button"
-                        role="switch"
-                        aria-checked={autoUpdateCheck}
-                        aria-label="Check for updates automatically"
-                        onClick={() => setAutoUpdateChecks(!autoUpdateCheck)}
-                      >
-                        <span />
-                      </button>
                     </div>
 
                     <div className="settings-section-heading">Diagnostics</div>
