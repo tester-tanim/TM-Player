@@ -20,6 +20,8 @@ fn main() {
             toggle_mute
         ])
         .setup(|app| {
+            configure_libmpv_search_path(app)?;
+
             #[cfg(windows)]
             let window_id = {
                 let window = app
@@ -35,6 +37,49 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
+}
+
+fn configure_libmpv_search_path(app: &tauri::App) -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Could not locate TM Player: {error}"))?;
+    let executable_dir = executable
+        .parent()
+        .ok_or_else(|| "Could not locate the TM Player application directory.".to_string())?;
+    let resource_dir = app
+        .path()
+        .resource_dir()
+        .map_err(|error| format!("Could not locate TM Player resources: {error}"))?;
+
+    let candidates = [
+        executable_dir.to_path_buf(),
+        executable_dir.join("resources"),
+        executable_dir.join("_up_").join("mpv-dev"),
+        resource_dir.clone(),
+        resource_dir.join("mpv-dev"),
+        resource_dir.join("_up_").join("mpv-dev"),
+    ];
+
+    let dll_directory = candidates
+        .iter()
+        .find(|directory| directory.join("libmpv-2.dll").is_file())
+        .ok_or_else(|| "The bundled libmpv-2.dll is missing. Reinstall TM Player.".to_string())?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetDllDirectoryW(path: *const u16) -> i32;
+        }
+
+        let wide_path: Vec<u16> = dll_directory.as_os_str().encode_wide().chain([0]).collect();
+        let result = unsafe { SetDllDirectoryW(wide_path.as_ptr()) };
+        if result == 0 {
+            return Err("Could not configure the libmpv DLL search path.".to_string());
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
