@@ -1,12 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod media;
-mod updater;
 
 use media::{resolve_youtube_stream, MediaPlayer, PlaybackState};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
-use updater::UpdateManager;
 
 fn main() {
     tauri::Builder::default()
@@ -19,11 +17,7 @@ fn main() {
             get_playback_state,
             seek,
             set_volume,
-            toggle_mute,
-            updater::check_for_updates,
-            updater::download_update,
-            updater::cancel_update_download,
-            updater::install_update
+            toggle_mute
         ])
         .setup(|app| {
             configure_libmpv_search_path(app)?;
@@ -39,10 +33,8 @@ fn main() {
             let window_id = None;
 
             app.manage(Arc::new(Mutex::new(MediaPlayer::new(window_id)?)));
-            app.manage(UpdateManager::default());
             Ok(())
         })
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
 }
