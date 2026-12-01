@@ -401,6 +401,7 @@ export default function App() {
   }
 
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
+  const audioPlaying = Boolean(file && !paused && /\.(mp3|flac|wav|m4a|aac|ogg)$/i.test(file));
   const visibleSettingsSections = SETTINGS_SECTIONS.filter((section) =>
     section.label.toLowerCase().includes(settingsSearch.trim().toLowerCase()),
   );
@@ -468,6 +469,19 @@ export default function App() {
       </header>
 
       <section className="player-stage">
+        {audioPlaying && (
+          <div className="audio-visualizer" aria-hidden="true">
+            <div className="audio-visualizer-grid">
+              {Array.from({ length: 25 }, (_, index) => (
+                <span
+                  key={index}
+                  className="audio-visualizer-tile"
+                  style={{ "--tile-index": index } as CSSProperties}
+                />
+              ))}
+            </div>
+          </div>
+        )}
         {!file && !mediaLoading && (
           <div className="welcome">
             <div className="welcome-mark" aria-hidden="true">TM</div>
