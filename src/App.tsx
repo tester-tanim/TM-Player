@@ -1,12 +1,14 @@
-import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { gt as isNewerVersion } from "semver";
 
 type PlaybackState = {
   position: number;
-  duration: number;
+  duration: number | null;
   paused: boolean;
   volume: number;
   muted: boolean;
@@ -21,12 +23,37 @@ type Theme =
   | "light"
   | "adaptive";
 
-type SettingsSection = "appearance" | "shortcuts" | "about";
+type SettingsSection = "appearance" | "shortcuts" | "updates" | "about";
+
+type ReleaseInfo = {
+  currentVersion: string;
+  version: string;
+  publishedAt: string | null;
+  notes: string;
+  releaseUrl: string;
+  assetName: string;
+  assetSize: number;
+};
+
+type UpdateProgress = {
+  downloadedBytes: number;
+  totalBytes: number | null;
+};
 
 const THEME_STORAGE_KEY = "tm-player-theme";
+const AUTO_UPDATE_STORAGE_KEY = "tm-player-auto-updates";
+const LAST_UPDATE_CHECK_STORAGE_KEY = "tm-player-last-update-check";
+const UPDATE_CHECK_INTERVAL_STORAGE_KEY = "tm-player-update-check-interval-hours";
+const SKIPPED_UPDATE_STORAGE_KEY = "tm-player-skipped-update";
+const REMINDED_UPDATE_STORAGE_KEY = "tm-player-reminded-update";
+const UPDATE_HISTORY_STORAGE_KEY = "tm-player-update-history";
+const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 6;
+const UPDATE_CHECK_INTERVAL_OPTIONS = [1, 3, 6, 12, 24] as const;
+const UPDATE_REMINDER_DELAY_MS = 24 * 60 * 60 * 1000;
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
+  { id: "updates", label: "Updates" },
   { id: "about", label: "About" },
 ];
 const THEME_OPTIONS: { value: Theme; label: string; swatch: string }[] = [
@@ -105,9 +132,52 @@ function formatTime(seconds: number) {
     : `${minutes}:${String(remainder).padStart(2, "0")}`;
 }
 
+function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  const unitIndex = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / 1024 ** unitIndex;
+  return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
 export default function App() {
   const [file, setFile] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [automaticUpdates, setAutomaticUpdates] = useState(
+    () => window.localStorage.getItem(AUTO_UPDATE_STORAGE_KEY) !== "false",
+  );
+  const [lastUpdateCheck, setLastUpdateCheck] = useState(
+    () => window.localStorage.getItem(LAST_UPDATE_CHECK_STORAGE_KEY),
+  );
+  const [updateCheckIntervalHours, setUpdateCheckIntervalHours] = useState<number>(() => {
+    const storedHours = Number(window.localStorage.getItem(UPDATE_CHECK_INTERVAL_STORAGE_KEY));
+    return UPDATE_CHECK_INTERVAL_OPTIONS.find((hours) => hours === storedHours)
+      ?? DEFAULT_UPDATE_CHECK_INTERVAL_HOURS;
+  });
+  const [releaseInfo, setReleaseInfo] = useState<ReleaseInfo | null>(null);
+  const [updateNoticeOpen, setUpdateNoticeOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState("");
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateDownloading, setUpdateDownloading] = useState(false);
+  const [updateDownloaded, setUpdateDownloaded] = useState(false);
+  const [updateCanceling, setUpdateCanceling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress>({
+    downloadedBytes: 0,
+    totalBytes: null,
+  });
+  const [updateHistory, setUpdateHistory] = useState<string[]>(() => {
+    try {
+      const history: unknown = JSON.parse(window.localStorage.getItem(UPDATE_HISTORY_STORAGE_KEY) ?? "[]");
+      return Array.isArray(history) ? history.filter((entry): entry is string => typeof entry === "string") : [];
+    } catch (reason) {
+      console.warn("Could not load TM Player update history.", reason);
+      return [];
+    }
+  });
+  const updateCheckInProgress = useRef(false);
+  const startupUpdateCheckStarted = useRef(false);
   const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(0);
   const [paused, setPaused] = useState(true);
@@ -115,7 +185,7 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>("about");
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
   const [settingsSearch, setSettingsSearch] = useState("");
   const [theme, setTheme] = useState<Theme>(() => {
     const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
@@ -182,6 +252,49 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    window.localStorage.setItem(AUTO_UPDATE_STORAGE_KEY, String(automaticUpdates));
+  }, [automaticUpdates]);
+
+  useEffect(() => {
+    if (!isTauri() || !automaticUpdates) return;
+
+    if (!startupUpdateCheckStarted.current) {
+      startupUpdateCheckStarted.current = true;
+      void checkForUpdates(false);
+    }
+
+    const intervalTimer = window.setInterval(() => {
+      void checkForUpdates(false);
+    }, updateCheckIntervalHours * 60 * 60 * 1000);
+
+    return () => {
+      window.clearInterval(intervalTimer);
+    };
+  }, [automaticUpdates, appVersion, lastUpdateCheck, updateCheckIntervalHours]);
+
+  useEffect(() => {
+    window.localStorage.setItem(
+      UPDATE_CHECK_INTERVAL_STORAGE_KEY,
+      String(updateCheckIntervalHours),
+    );
+  }, [updateCheckIntervalHours]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+
+    const previousVersion = window.localStorage.getItem("tm-player-installed-version");
+    if (previousVersion && previousVersion !== appVersion) {
+      const history = [
+        `${previousVersion} → ${appVersion} · ${new Date().toLocaleDateString()}`,
+        ...updateHistory,
+      ].slice(0, 5);
+      setUpdateHistory(history);
+      window.localStorage.setItem(UPDATE_HISTORY_STORAGE_KEY, JSON.stringify(history));
+    }
+    window.localStorage.setItem("tm-player-installed-version", appVersion);
+  }, [appVersion]);
+
+  useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = theme;
     root.style.setProperty("--adaptive-accent", adaptiveAccent);
@@ -237,9 +350,10 @@ export default function App() {
     if (!file) return;
 
     const refresh = () => {
-      void invoke<PlaybackState>("get_playback_state")
+      void invoke<PlaybackState | null>("get_playback_state")
         .then((state) => {
-          setDuration(state.duration);
+          if (!state) return;
+          setDuration(state.duration ?? 0);
           setPaused(state.paused);
           setVolume(state.volume);
           setMuted(state.muted);
@@ -288,6 +402,7 @@ export default function App() {
         }],
       });
       if (typeof selected !== "string") return;
+      setMediaLoading(true);
       await invoke("open_media", { path: selected });
       setFile(selected);
       setPosition(0);
@@ -295,6 +410,8 @@ export default function App() {
       setArtworkCaptureVersion((version) => version + 1);
     } catch (reason) {
       setError(String(reason));
+    } finally {
+      setMediaLoading(false);
     }
   }
 
@@ -326,6 +443,7 @@ export default function App() {
     }
 
     setStreaming(true);
+    setMediaLoading(true);
     try {
       await invoke("open_youtube", { url: url.href });
       setFile(url.href);
@@ -338,6 +456,7 @@ export default function App() {
       setStreamError(String(reason));
     } finally {
       setStreaming(false);
+      setMediaLoading(false);
     }
   }
 
@@ -384,6 +503,142 @@ export default function App() {
     }
   }
 
+  async function checkForUpdates(manual = true) {
+    if (!isTauri()) {
+      setUpdateStatus("Update checks are available in the installed desktop app.");
+      return;
+    }
+    if (updateCheckInProgress.current) return;
+
+    updateCheckInProgress.current = true;
+    setCheckingUpdates(true);
+    setUpdateError(null);
+    if (manual) setUpdateStatus("Checking GitHub Releases…");
+    try {
+      const release = await invoke<ReleaseInfo | null>("check_for_updates");
+      const checkedAt = new Date().toISOString();
+      window.localStorage.setItem(LAST_UPDATE_CHECK_STORAGE_KEY, checkedAt);
+      setLastUpdateCheck(checkedAt);
+
+      if (!release || !isNewerVersion(release.version, release.currentVersion)) {
+        setReleaseInfo(null);
+        setUpdateNoticeOpen(false);
+        if (manual) setUpdateStatus(`TM Player ${release?.currentVersion ?? appVersion} is up to date.`);
+        return;
+      }
+
+      if (window.localStorage.getItem(SKIPPED_UPDATE_STORAGE_KEY) === release.version) {
+        setUpdateStatus(`Version ${release.version} is skipped.`);
+        return;
+      }
+
+      const reminder = window.localStorage.getItem(REMINDED_UPDATE_STORAGE_KEY);
+      if (reminder) {
+        try {
+          const parsed: unknown = JSON.parse(reminder);
+          if (
+            typeof parsed === "object" &&
+            parsed !== null &&
+            "version" in parsed &&
+            "until" in parsed &&
+            parsed.version === release.version &&
+            typeof parsed.until === "number" &&
+            parsed.until > Date.now()
+          ) {
+            setUpdateStatus(`You’ll be reminded about ${release.version} later.`);
+            return;
+          }
+        } catch (reason) {
+          window.localStorage.removeItem(REMINDED_UPDATE_STORAGE_KEY);
+          setUpdateError(`Could not read the saved update reminder: ${String(reason)}`);
+        }
+      }
+
+      setReleaseInfo(release);
+      setUpdateNoticeOpen(true);
+      setUpdateDownloaded(false);
+      setUpdateProgress({ downloadedBytes: 0, totalBytes: release.assetSize });
+      setUpdateStatus(`Version ${release.version} is available.`);
+    } catch (reason) {
+      const message = String(reason);
+      setUpdateError(message);
+      if (manual) setUpdateStatus("Could not check for updates.");
+    } finally {
+      updateCheckInProgress.current = false;
+      setCheckingUpdates(false);
+    }
+  }
+
+  async function downloadUpdate() {
+    if (!releaseInfo || updateDownloading) return;
+
+    setUpdateError(null);
+    setUpdateDownloading(true);
+    setUpdateCanceling(false);
+    setUpdateProgress({ downloadedBytes: 0, totalBytes: releaseInfo.assetSize });
+    let unlisten: (() => void) | undefined;
+    try {
+      unlisten = await listen<UpdateProgress>("update-download-progress", ({ payload }) => {
+        setUpdateProgress(payload);
+      });
+      await invoke("download_update");
+      setUpdateDownloaded(true);
+      setUpdateStatus(`Verified ${releaseInfo.assetName}. Ready to install.`);
+    } catch (reason) {
+      const message = String(reason);
+      if (message.toLowerCase().includes("canceled")) {
+        setUpdateStatus("Update download canceled.");
+      } else {
+        setUpdateError(message);
+        setUpdateStatus("Update download failed. You can retry.");
+      }
+    } finally {
+      unlisten?.();
+      setUpdateDownloading(false);
+      setUpdateCanceling(false);
+    }
+  }
+
+  async function cancelUpdateDownload() {
+    if (!updateDownloading || updateCanceling) return;
+    setUpdateCanceling(true);
+    try {
+      await invoke("cancel_update_download");
+    } catch (reason) {
+      setUpdateCanceling(false);
+      setUpdateError(`Could not cancel the download: ${String(reason)}`);
+    }
+  }
+
+  async function installUpdate() {
+    setUpdateError(null);
+    setUpdateStatus("Starting the verified installer…");
+    try {
+      await invoke("install_update");
+      setUpdateStatus("The installer is starting. TM Player will restart when it finishes.");
+    } catch (reason) {
+      setUpdateError(String(reason));
+      setUpdateStatus("The update could not be installed. Your current version is unchanged.");
+    }
+  }
+
+  function remindAboutUpdateLater() {
+    if (!releaseInfo) return;
+    window.localStorage.setItem(
+      REMINDED_UPDATE_STORAGE_KEY,
+      JSON.stringify({ version: releaseInfo.version, until: Date.now() + UPDATE_REMINDER_DELAY_MS }),
+    );
+    setUpdateNoticeOpen(false);
+    setUpdateStatus(`You’ll be reminded about ${releaseInfo.version} in 24 hours.`);
+  }
+
+  function skipUpdateVersion() {
+    if (!releaseInfo) return;
+    window.localStorage.setItem(SKIPPED_UPDATE_STORAGE_KEY, releaseInfo.version);
+    setUpdateNoticeOpen(false);
+    setUpdateStatus(`Version ${releaseInfo.version} will be skipped.`);
+  }
+
   async function copyAboutInfo() {
     try {
       await navigator.clipboard.writeText(`TM Player ${appVersion}\nWindows · libmpv`);
@@ -422,6 +677,14 @@ export default function App() {
           <Icon name="chevron" size={13} />
           <strong>{file ? title : "No media selected"}</strong>
         </div>
+        <div
+          className="window-drag-region"
+          onMouseDown={(event) => {
+            if (event.button !== 0 || !appWindow) return;
+            void appWindow.startDragging().catch((reason: unknown) => setError(String(reason)));
+          }}
+          aria-hidden="true"
+        />
         <div className="window-actions">
           <button className="header-action" onClick={() => void toggleFullscreen()} title="Fullscreen">
             <Icon name="fullscreen" size={14} />
@@ -453,7 +716,7 @@ export default function App() {
       </header>
 
       <section className="player-stage">
-        {!file && (
+        {!file && !mediaLoading && (
           <div className="welcome">
             <div className="welcome-mark" aria-hidden="true">TM</div>
             <p className="eyebrow">YOUR MEDIA, YOUR WAY</p>
@@ -465,7 +728,85 @@ export default function App() {
             </button>
           </div>
         )}
+        {mediaLoading && (
+          <div className="media-loading" role="status">
+            <span className="media-loading-spinner" aria-hidden="true" />
+            <span>Opening media…</span>
+          </div>
+        )}
         {error && <div className="error-toast" role="alert">{error}</div>}
+        {releaseInfo && updateNoticeOpen && (
+          <aside className="update-notice" aria-label={`TM Player ${releaseInfo.version} update`}>
+            <header className="update-notice-heading">
+              <strong>Update available</strong>
+              <button onClick={remindAboutUpdateLater} aria-label="Remind me about this update later">
+                <Icon name="close" size={13} />
+              </button>
+            </header>
+            <div className="update-notice-version">
+              <strong>TM Player {releaseInfo.version}</strong>
+              <span>Current version {releaseInfo.currentVersion}</span>
+            </div>
+            <p className="update-release-date">
+              Released {releaseInfo.publishedAt
+                ? new Date(releaseInfo.publishedAt).toLocaleDateString()
+                : "date unavailable"}
+            </p>
+            {releaseInfo.notes && <p className="update-release-notes">{releaseInfo.notes}</p>}
+            {updateDownloading && (
+              <div className="update-download-progress">
+                <div className="update-progress-label">
+                  <span>{updateCanceling ? "Canceling…" : "Downloading update…"}</span>
+                  <span>
+                    {updateProgress.totalBytes
+                      ? `${Math.min(100, Math.floor((updateProgress.downloadedBytes / updateProgress.totalBytes) * 100))}%`
+                      : formatBytes(updateProgress.downloadedBytes)}
+                  </span>
+                </div>
+                <progress
+                  max={updateProgress.totalBytes ?? 1}
+                  value={updateProgress.totalBytes
+                    ? Math.min(updateProgress.downloadedBytes, updateProgress.totalBytes)
+                    : 0}
+                />
+                <small>
+                  {formatBytes(updateProgress.downloadedBytes)} of{" "}
+                  {formatBytes(updateProgress.totalBytes ?? releaseInfo.assetSize)}
+                </small>
+              </div>
+            )}
+            {updateError && <p className="update-error" role="alert">{updateError}</p>}
+            <div className="update-notice-actions">
+              {updateDownloaded ? (
+                <button className="update-primary-button" onClick={() => void installUpdate()}>
+                  Install and restart
+                </button>
+              ) : updateDownloading ? (
+                <button
+                  className="update-secondary-button"
+                  onClick={() => void cancelUpdateDownload()}
+                  disabled={updateCanceling}
+                >
+                  Cancel download
+                </button>
+              ) : (
+                <button className="update-primary-button" onClick={() => void downloadUpdate()}>
+                  {updateError ? "Retry download" : "Update now"}
+                </button>
+              )}
+              {!updateDownloading && !updateDownloaded && (
+                <>
+                  <button className="update-secondary-button" onClick={remindAboutUpdateLater}>
+                    Remind me later
+                  </button>
+                  <button className="update-text-button" onClick={skipUpdateVersion}>
+                    Skip this version
+                  </button>
+                </>
+              )}
+            </div>
+          </aside>
+        )}
 
         {streamDialogOpen && (
           <div
@@ -523,9 +864,16 @@ export default function App() {
         )}
 
         {settingsOpen && (
-          <section className="settings-screen" role="dialog" aria-modal="true" aria-label="Settings">
-            <header className="settings-titlebar" data-tauri-drag-region>
+          <section className="settings-screen" role="dialog" aria-label="Settings">
+            <header className="settings-titlebar">
               <strong>Settings</strong>
+              <button
+                className="settings-close-button"
+                onClick={() => setSettingsOpen(false)}
+                aria-label="Close settings"
+              >
+                <Icon name="close" size={14} />
+              </button>
             </header>
             <div className="settings-layout">
               <nav className="settings-sidebar" aria-label="Settings sections">
@@ -595,6 +943,77 @@ export default function App() {
                   </section>
                 )}
 
+                {settingsSection === "updates" && (
+                  <section className="updates-page" aria-labelledby="updates-heading">
+                    <h2 id="updates-heading">Updates</h2>
+                    <div className="update-current-version">
+                      <div>
+                        <strong>Installed version</strong>
+                        <p>TM Player {appVersion}</p>
+                      </div>
+                      <button
+                        className="about-secondary-button"
+                        onClick={() => void checkForUpdates(true)}
+                        disabled={checkingUpdates}
+                      >
+                        {checkingUpdates ? "Checking…" : "Check for updates"}
+                      </button>
+                    </div>
+                    <label className="update-auto-setting">
+                      <span>
+                        <strong>Check automatically</strong>
+                        <small>
+                          Check at startup and every {updateCheckIntervalHours} hours.
+                        </small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={automaticUpdates}
+                        onChange={(event) => {
+                          const enabled = event.currentTarget.checked;
+                          setAutomaticUpdates(enabled);
+                          if (enabled) void checkForUpdates(false);
+                        }}
+                      />
+                    </label>
+                    <label className="update-interval-setting">
+                      <span>
+                        <strong>Automatic check interval</strong>
+                      </span>
+                      <select
+                        aria-label="Automatic update check interval"
+                        value={updateCheckIntervalHours}
+                        onChange={(event) => {
+                          const hours = Number(event.currentTarget.value);
+                          if (UPDATE_CHECK_INTERVAL_OPTIONS.some((option) => option === hours)) {
+                            setUpdateCheckIntervalHours(hours);
+                          }
+                        }}
+                      >
+                        {UPDATE_CHECK_INTERVAL_OPTIONS.map((hours) => (
+                          <option key={hours} value={hours}>
+                            Every {hours} {hours === 1 ? "hour" : "hours"}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <p className="update-check-status" role="status">
+                      {updateStatus || (lastUpdateCheck
+                        ? `Last checked ${new Date(lastUpdateCheck).toLocaleString()}`
+                        : "Updates are checked over HTTPS from GitHub Releases.")}
+                    </p>
+                    {updateError && <p className="update-error" role="alert">{updateError}</p>}
+                    <div className="settings-section-heading">Update history</div>
+                    {updateHistory.length > 0 ? (
+                      <div className="update-history-list">
+                        {updateHistory.map((entry) => <p key={entry}>{entry}</p>)}
+                      </div>
+                    ) : (
+                      <p className="update-history-empty">No updates have been installed yet.</p>
+                    )}
+                  </section>
+                )}
+
                 {settingsSection === "about" && (
                   <section className="about-page" aria-labelledby="about-heading">
                     <h2 id="about-heading">About</h2>
@@ -633,13 +1052,13 @@ export default function App() {
               </div>
             </div>
             <footer className="settings-footer">
-              <span>Changes apply once and are saved automatically.</span>
+              <span>Saved automatically</span>
               <button className="settings-done-button" onClick={() => setSettingsOpen(false)}>Done</button>
             </footer>
           </section>
         )}
 
-        <section className="control-dock" aria-label="Playback controls">
+        <section className={`control-dock ${file ? "media-active" : ""}`} aria-label="Playback controls">
           <div className="transport-controls">
             <button className="icon-button seek-button" disabled={!file} onClick={() => void seekTo(position - 10)} title="Back 10 seconds">
               <Icon name="rewind" size={15} /><small>10</small>

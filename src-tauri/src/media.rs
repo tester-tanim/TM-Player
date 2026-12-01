@@ -14,7 +14,7 @@ const MAX_ARTWORK_PIXELS: u64 = 32_000_000;
 #[derive(Serialize)]
 pub struct PlaybackState {
     position: f64,
-    duration: f64,
+    duration: Option<f64>,
     paused: bool,
     volume: f64,
     muted: bool,
@@ -33,6 +33,7 @@ impl MediaPlayer {
     pub fn new(window_id: Option<i64>) -> Result<Self, libmpv::Error> {
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("audio-display", "embedded-first")?;
+            init.set_property("hwdec", "auto-safe")?;
             init.set_property("volume", 70.0)?;
             if let Some(window_id) = window_id {
                 init.set_property("wid", window_id)?;
@@ -66,14 +67,25 @@ impl MediaPlayer {
         self.mpv.set_property("pause", !paused)
     }
 
-    pub fn playback_state(&self) -> Result<PlaybackState, libmpv::Error> {
-        Ok(PlaybackState {
-            position: self.mpv.get_property("time-pos")?,
-            duration: self.mpv.get_property("duration")?,
+    pub fn playback_state(&self) -> Result<Option<PlaybackState>, libmpv::Error> {
+        let position = match self.mpv.get_property("time-pos") {
+            Ok(position) => position,
+            Err(error) if is_property_unavailable(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let duration = match self.mpv.get_property("duration") {
+            Ok(duration) => Some(duration),
+            Err(error) if is_property_unavailable(&error) => None,
+            Err(error) => return Err(error),
+        };
+
+        Ok(Some(PlaybackState {
+            position,
+            duration,
             paused: self.mpv.get_property("pause")?,
             volume: self.mpv.get_property("volume")?,
             muted: self.mpv.get_property("mute")?,
-        })
+        }))
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
@@ -162,6 +174,13 @@ impl MediaPlayer {
 
         Ok(dominant_artwork_accent(&image))
     }
+}
+
+fn is_property_unavailable(error: &libmpv::Error) -> bool {
+    matches!(
+        error,
+        libmpv::Error::Raw(code) if *code == libmpv::mpv_error::PropertyUnavailable
+    )
 }
 
 fn dominant_artwork_accent(image: &DynamicImage) -> Option<String> {
@@ -426,8 +445,21 @@ fn escape_command_argument(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{dominant_artwork_accent, escape_command_argument, validate_youtube_url};
+    use super::{
+        dominant_artwork_accent, escape_command_argument, is_property_unavailable,
+        validate_youtube_url,
+    };
     use image::{DynamicImage, ImageBuffer, Rgb};
+
+    #[test]
+    fn identifies_unavailable_mpv_properties() {
+        assert!(is_property_unavailable(&libmpv::Error::Raw(
+            libmpv::mpv_error::PropertyUnavailable
+        )));
+        assert!(!is_property_unavailable(&libmpv::Error::Raw(
+            libmpv::mpv_error::Generic
+        )));
+    }
 
     #[test]
     fn quotes_paths_for_mpv_command_strings() {

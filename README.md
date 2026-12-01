@@ -40,6 +40,50 @@ The Tauri bundler downloads the NSIS and WiX build tools when needed, so a
 separate system-wide install is not required. Allow network access during the
 first installer build.
 
+## In-app updates and publishing releases
+
+The desktop app checks GitHub Releases on startup and at the configured
+interval (six hours by default) when automatic checks are enabled. Users can
+also check manually from **Settings → Updates**. Only stable
+`vMAJOR.MINOR.PATCH` releases are offered. Update packages are verified with
+Tauri's minisign signature and the SHA-256 digest published by GitHub before
+the installer is launched.
+
+One-time repository setup:
+
+1. Keep the updater private key generated for this app in a secure backup
+   outside the repository. Never commit it. The matching public key is already
+   configured in `src-tauri/tauri.conf.json`.
+2. In the GitHub repository, add an Actions secret named
+   `TAURI_SIGNING_PRIVATE_KEY` containing the complete private-key file
+   contents. Add `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` only if the key has a
+   password.
+3. Ensure Actions are enabled and the workflow has permission to create
+   releases (`contents: write`).
+
+To publish a stable release, commit and push the changes, create an annotated
+version tag, then push it:
+
+```powershell
+git tag -a v1.2.0 -m "TM Player 1.2.0"
+git push origin v1.2.0
+```
+
+The tag-triggered workflow validates the tag, synchronizes `package.json`,
+`package-lock.json`, `src-tauri/Cargo.toml`, and `src-tauri/Cargo.lock`, runs the
+frontend build and Rust tests, builds a signed Windows NSIS updater, prepares a
+draft GitHub Release with generated notes, uploads `latest.json` and
+`SHA256SUMS.txt`, then publishes the release only after all assets are ready.
+Do not reuse or move a published version tag. Prerelease tags are rejected by
+the workflow's version validation.
+
+The updater signature protects package integrity and authenticity. Windows
+Authenticode signing and publisher-name pinning are not configured; they
+require a code-signing certificate and are separate from Tauri's updater
+signature. Automatic rollback after a partially failed installer is also not
+implemented; recovery requires reinstalling a valid release. App data remains
+outside the installed application files.
+
 The playback timeline shows elapsed and total time. Drag its slider and release
 to seek to a position; the displayed time follows playback.
 

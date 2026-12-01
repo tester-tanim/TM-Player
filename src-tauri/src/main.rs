@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod media;
+mod updater;
 
 use media::{resolve_youtube_stream, MediaPlayer, PlaybackState};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
+use updater::UpdateManager;
 
 fn main() {
     tauri::Builder::default()
@@ -17,7 +19,11 @@ fn main() {
             get_playback_state,
             seek,
             set_volume,
-            toggle_mute
+            toggle_mute,
+            updater::check_for_updates,
+            updater::download_update,
+            updater::cancel_update_download,
+            updater::install_update
         ])
         .setup(|app| {
             configure_libmpv_search_path(app)?;
@@ -33,15 +39,17 @@ fn main() {
             let window_id = None;
 
             app.manage(Arc::new(Mutex::new(MediaPlayer::new(window_id)?)));
+            app.manage(UpdateManager::default());
             Ok(())
         })
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
 }
 
 fn configure_libmpv_search_path(app: &tauri::App) -> Result<(), String> {
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("Could not locate TM Player: {error}"))?;
+    let executable =
+        std::env::current_exe().map_err(|error| format!("Could not locate TM Player: {error}"))?;
     let executable_dir = executable
         .parent()
         .ok_or_else(|| "Could not locate the TM Player application directory.".to_string())?;
@@ -83,15 +91,20 @@ fn configure_libmpv_search_path(app: &tauri::App) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_media(
+async fn open_media(
     path: String,
     player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
 ) -> Result<(), String> {
-    player
-        .lock()
-        .map_err(|_| "media player lock failed".to_string())?
-        .open(&path)
-        .map_err(|error| error.to_string())
+    let player = Arc::clone(&*player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .open(&path)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Media opening failed: {error}"))?
 }
 
 #[tauri::command]
@@ -143,7 +156,7 @@ fn toggle_playback(player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>) -> Result<
 #[tauri::command]
 fn get_playback_state(
     player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
-) -> Result<PlaybackState, String> {
+) -> Result<Option<PlaybackState>, String> {
     player
         .lock()
         .map_err(|_| "media player lock failed".to_string())?
