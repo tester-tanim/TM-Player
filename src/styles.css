@@ -747,6 +747,7 @@ kbd {
   border-bottom: 1px solid #d8dde5;
 }
 .update-status-indicator { color: #af771e; font-weight: 700; }
+.update-status-indicator.available { color: #315fe0; }
 .about-update-status { flex: 1; color: #454d58; }
 .about-secondary-button {
   min-height: 32px;
