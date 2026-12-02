@@ -14,7 +14,7 @@ fn main() {
             load_subtitle,
             open_youtube,
             get_adaptive_accent,
-            toggle_playback,
+            set_paused,
             get_playback_state,
             set_playback_speed,
             set_repeat_one,
@@ -173,11 +173,14 @@ async fn get_audio_artwork(
 }
 
 #[tauri::command]
-fn toggle_playback(player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>) -> Result<(), String> {
+fn set_paused(
+    paused: bool,
+    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+) -> Result<(), String> {
     player
         .lock()
         .map_err(|_| "media player lock failed".to_string())?
-        .toggle_pause()
+        .set_paused(paused)
         .map_err(|error| error.to_string())
 }
 

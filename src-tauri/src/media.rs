@@ -17,7 +17,6 @@ const MAX_ARTWORK_PIXELS: u64 = 32_000_000;
 pub struct PlaybackState {
     position: f64,
     duration: Option<f64>,
-    paused: bool,
     volume: f64,
     muted: bool,
     ended: bool,
@@ -76,9 +75,8 @@ impl MediaPlayer {
         self.mpv.set_property("pause", false)
     }
 
-    pub fn toggle_pause(&mut self) -> Result<(), libmpv::Error> {
-        let paused: bool = self.mpv.get_property("pause")?;
-        self.mpv.set_property("pause", !paused)
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), libmpv::Error> {
+        self.mpv.set_property("pause", paused)
     }
 
     pub fn playback_state(&self) -> Result<Option<PlaybackState>, libmpv::Error> {
@@ -96,7 +94,6 @@ impl MediaPlayer {
         Ok(Some(PlaybackState {
             position,
             duration,
-            paused: self.mpv.get_property("pause")?,
             volume: self.mpv.get_property("volume")?,
             muted: self.mpv.get_property("mute")?,
             ended: self.mpv.get_property("eof-reached")?,
@@ -242,7 +239,9 @@ impl MediaPlayer {
 fn is_property_unavailable(error: &libmpv::Error) -> bool {
     matches!(
         error,
-        libmpv::Error::Raw(code) if *code == libmpv::mpv_error::PropertyUnavailable
+        libmpv::Error::Raw(code)
+            if *code == libmpv::mpv_error::PropertyUnavailable
+                || *code == libmpv::mpv_error::PropertyNotFound
     )
 }
 
@@ -518,6 +517,9 @@ mod tests {
     fn identifies_unavailable_mpv_properties() {
         assert!(is_property_unavailable(&libmpv::Error::Raw(
             libmpv::mpv_error::PropertyUnavailable
+        )));
+        assert!(is_property_unavailable(&libmpv::Error::Raw(
+            libmpv::mpv_error::PropertyNotFound
         )));
         assert!(!is_property_unavailable(&libmpv::Error::Raw(
             libmpv::mpv_error::Generic

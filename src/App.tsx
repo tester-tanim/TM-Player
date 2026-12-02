@@ -7,7 +7,6 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 type PlaybackState = {
   position: number;
   duration: number | null;
-  paused: boolean;
   volume: number;
   muted: boolean;
   ended: boolean;
@@ -312,7 +311,6 @@ export default function App() {
         .then((state) => {
           if (!state) return;
           setDuration(state.duration ?? 0);
-          setPaused(state.paused);
           setVolume(state.volume);
           setMuted(state.muted);
           setMediaInfo({ title: state.title, artist: state.artist, album: state.album });
@@ -342,6 +340,7 @@ export default function App() {
             if (repeatMode === "all" && queue.length > 0) {
               void openQueuedMedia(queueIndex + 1 < queue.length ? queueIndex + 1 : 0);
             } else {
+              setPaused(true);
               setPosition(0);
               setRecentMedia((items) => items.map((item) =>
                 item.path === file && item.position !== 0 ? { ...item, position: 0 } : item,
@@ -415,7 +414,7 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [position, duration, volume, settingsOpen, libraryPanel]);
+  }, [position, duration, volume, paused, settingsOpen, libraryPanel]);
 
   async function playMedia(path: string, resumePosition = 0) {
     setError(null);
@@ -546,11 +545,10 @@ export default function App() {
   }
 
   async function togglePlayback() {
+    const nextPaused = !paused;
     try {
-      await invoke("toggle_playback");
-      const state = await invoke<PlaybackState | null>("get_playback_state");
-      if (state) setPaused(state.paused);
-      else setPaused((current) => !current);
+      await invoke("set_paused", { paused: nextPaused });
+      setPaused(nextPaused);
     } catch (reason) {
       setError(String(reason));
     }
