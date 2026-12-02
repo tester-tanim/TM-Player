@@ -184,7 +184,7 @@ export default function App() {
     const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
     return isTheme(storedTheme) ? storedTheme : "nothing";
   });
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [appVersion, setAppVersion] = useState("0.3.0");
   const [aboutStatus, setAboutStatus] = useState("");
   const [adaptiveAccent, setAdaptiveAccent] = useState("#72d6c6");
   const [adaptiveStatus, setAdaptiveStatus] = useState("");

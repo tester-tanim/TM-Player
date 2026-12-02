@@ -1,7 +1,8 @@
-import { copyFile, readdir } from "node:fs/promises";
+import { copyFile, readFile, readdir } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 
 const bundleDirectory = resolve("src-tauri", "target", "release", "bundle");
+const { version } = JSON.parse(await readFile("package.json", "utf8"));
 const installers = [
   { directory: "nsis", extension: ".exe", name: "TM Player.EXE" },
   { directory: "msi", extension: ".msi", name: "TM Player.MSI" },
@@ -20,7 +21,11 @@ for (const installer of installers) {
 
   const destination = join(directory, installer.name);
   const sources = entries
-    .filter((entry) => entry.isFile() && extname(entry.name).toLowerCase() === installer.extension)
+    .filter((entry) =>
+      entry.isFile() &&
+      entry.name.startsWith(`TM Player_${version}_`) &&
+      extname(entry.name).toLowerCase() === installer.extension,
+    )
     .map((entry) => join(directory, entry.name))
     .filter((source) => source !== destination);
 
