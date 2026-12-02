@@ -399,7 +399,7 @@ export default function App() {
         setLibraryPanel(null);
       } else if (event.code === "Space") {
         event.preventDefault();
-        void invoke("toggle_playback").catch((reason: unknown) => setError(String(reason)));
+        void togglePlayback();
       } else if (event.code === "ArrowLeft" || event.code === "ArrowRight") {
         event.preventDefault();
         void seekTo(position + (event.code === "ArrowLeft" ? -10 : 10));
@@ -429,6 +429,7 @@ export default function App() {
       setFile(path);
       setPosition(0);
       setDuration(0);
+      setPaused(false);
       setMediaInfo({ title: null, artist: null, album: null });
       setAudioArtwork(null);
       pendingResume.current = resumePosition > 0 ? resumePosition : null;
@@ -544,6 +545,17 @@ export default function App() {
     }
   }
 
+  async function togglePlayback() {
+    try {
+      await invoke("toggle_playback");
+      const state = await invoke<PlaybackState | null>("get_playback_state");
+      if (state) setPaused(state.paused);
+      else setPaused((current) => !current);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
   async function cyclePlaybackSpeed() {
     const currentIndex = PLAYBACK_SPEEDS.indexOf(playbackSpeed);
     const nextSpeed = PLAYBACK_SPEEDS[(currentIndex + 1) % PLAYBACK_SPEEDS.length];
@@ -617,6 +629,7 @@ export default function App() {
       setFile(url.href);
       setPosition(0);
       setDuration(0);
+      setPaused(false);
       setQueue([url.href]);
       setQueueIndex(0);
       setMediaInfo({ title: null, artist: null, album: null });
@@ -1068,7 +1081,7 @@ export default function App() {
             <button
               className="play-button"
               disabled={!file}
-              onClick={() => void invoke("toggle_playback").catch((reason: unknown) => setError(String(reason)))}
+              onClick={() => void togglePlayback()}
               title={paused ? "Play" : "Pause"}
               aria-label={paused ? "Play" : "Pause"}
             >

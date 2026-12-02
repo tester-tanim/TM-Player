@@ -52,7 +52,8 @@ impl MediaPlayer {
 
     pub fn open(&mut self, path: &str) -> Result<(), libmpv::Error> {
         let path = escape_command_argument(path);
-        self.mpv.command("loadfile", &[&path])
+        self.mpv.command("loadfile", &[&path])?;
+        self.mpv.set_property("pause", false)
     }
 
     pub fn load_subtitle(&mut self, path: &str) -> Result<(), libmpv::Error> {
@@ -68,10 +69,11 @@ impl MediaPlayer {
         if let Some(audio_url) = stream.audio_url {
             let options = escape_command_argument(&format!("audio-file={audio_url}"));
             self.mpv
-                .command("loadfile", &[&video_url, "replace", "-1", &options])
+                .command("loadfile", &[&video_url, "replace", "-1", &options])?;
         } else {
-            self.mpv.command("loadfile", &[&video_url])
+            self.mpv.command("loadfile", &[&video_url])?;
         }
+        self.mpv.set_property("pause", false)
     }
 
     pub fn toggle_pause(&mut self) -> Result<(), libmpv::Error> {
