@@ -8,6 +8,7 @@ build = "build.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+base64 = "0.23"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 libmpv = { package = "libmpv-sirno", version = "2.0.2-fork.1" }

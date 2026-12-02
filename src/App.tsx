@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
@@ -10,7 +10,16 @@ type PlaybackState = {
   paused: boolean;
   volume: number;
   muted: boolean;
+  ended: boolean;
+  path: string | null;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
 };
+
+type RecentMedia = { path: string; position: number; playedAt: number };
+type LibraryPanel = "queue" | "recent" | null;
+type RepeatMode = "off" | "one" | "all";
 
 type Theme =
   | "nothing"
@@ -24,6 +33,9 @@ type Theme =
 type SettingsSection = "appearance" | "shortcuts" | "about";
 
 const THEME_STORAGE_KEY = "tm-player-theme";
+const RECENT_MEDIA_STORAGE_KEY = "tm-player-recent-media";
+const MAX_RECENT_MEDIA = 20;
+const PLAYBACK_SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
@@ -43,6 +55,32 @@ function isTheme(value: string | null): value is Theme {
   return THEME_OPTIONS.some((option) => option.value === value);
 }
 
+function getRecentMedia(): RecentMedia[] {
+  try {
+    const stored: unknown = JSON.parse(window.localStorage.getItem(RECENT_MEDIA_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(stored)) return [];
+    return stored.filter((entry): entry is RecentMedia =>
+      typeof entry?.path === "string" &&
+      typeof entry.position === "number" &&
+      Number.isFinite(entry.position) &&
+      typeof entry.playedAt === "number" &&
+      Number.isFinite(entry.playedAt),
+    ).slice(0, MAX_RECENT_MEDIA);
+  } catch {
+    return [];
+  }
+}
+
+function mediaName(path: string) {
+  return path.startsWith("https://") ? "YouTube stream" : path.split(/[\\/]/).pop() ?? path;
+}
+
+function matchesMediaPath(first: string | null, second: string) {
+  if (!first) return false;
+  if (first.startsWith("https://") || second.startsWith("https://")) return first === second;
+  return first.replaceAll("\\", "/").toLowerCase() === second.replaceAll("\\", "/").toLowerCase();
+}
+
 type IconName =
   | "play"
   | "pause"
@@ -57,7 +95,12 @@ type IconName =
   | "restore"
   | "close"
   | "plus"
-  | "chevron";
+  | "chevron"
+  | "subtitles"
+  | "skip-back"
+  | "skip-forward"
+  | "queue"
+  | "history";
 
 function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
   const paths: Record<IconName, ReactNode> = {
@@ -75,6 +118,11 @@ function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
     close: <path d="m6 6 12 12M18 6 6 18" />,
     plus: <path d="M12 5v14m-7-7h14" />,
     chevron: <path d="m9 18 6-6-6-6" />,
+    subtitles: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M6 10h5m-5 4h3m3-4h4m-4 4h4" /></>,
+    "skip-back": <><path d="M5 5v14" /><path d="m19 5-11 7 11 7z" /></>,
+    "skip-forward": <><path d="M19 5v14" /><path d="m5 5 11 7-11 7z" /></>,
+    queue: <><path d="M4 6h16M4 12h10M4 18h10" /><path d="M17 15v6m-3-3h6" /></>,
+    history: <><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8" /><path d="M3 3v5h5m4-1v5l3 2" /></>,
   };
 
   return (
@@ -115,6 +163,20 @@ export default function App() {
   const [volume, setVolume] = useState(70);
   const [muted, setMuted] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
+  const [queue, setQueue] = useState<string[]>([]);
+  const [queueIndex, setQueueIndex] = useState(0);
+  const [libraryPanel, setLibraryPanel] = useState<LibraryPanel>(null);
+  const [recentMedia, setRecentMedia] = useState<RecentMedia[]>(getRecentMedia);
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>("off");
+  const [mediaInfo, setMediaInfo] = useState<Pick<PlaybackState, "title" | "artist" | "album">>({
+    title: null,
+    artist: null,
+    album: null,
+  });
+  const [audioArtwork, setAudioArtwork] = useState<string | null>(null);
+  const pendingResume = useRef<number | null>(null);
+  const handledEndIndex = useRef<number | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
   const [settingsSearch, setSettingsSearch] = useState("");
@@ -190,6 +252,14 @@ export default function App() {
   }, [theme, adaptiveAccent]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(RECENT_MEDIA_STORAGE_KEY, JSON.stringify(recentMedia));
+    } catch (reason) {
+      setError(`Could not save recent media: ${String(reason)}`);
+    }
+  }, [recentMedia]);
+
+  useEffect(() => {
     if (!file || theme !== "adaptive") return;
 
     let cancelled = false;
@@ -245,7 +315,39 @@ export default function App() {
           setPaused(state.paused);
           setVolume(state.volume);
           setMuted(state.muted);
+          setMediaInfo({ title: state.title, artist: state.artist, album: state.album });
           if (!scrubbing) setPosition(state.position);
+          setRecentMedia((items) => {
+            const index = items.findIndex((item) => item.path === file);
+            if (index < 0 || Math.abs(items[index].position - state.position) < 1) return items;
+            return items.map((item, itemIndex) =>
+              itemIndex === index ? { ...item, position: state.position } : item,
+            );
+          });
+
+          if (pendingResume.current !== null && matchesMediaPath(state.path, file) && !file.startsWith("https://") && (state.duration ?? 0) > 0) {
+            const resumeAt = Math.min(pendingResume.current, Math.max(0, (state.duration ?? 0) - 1));
+            pendingResume.current = null;
+            if (resumeAt > 0) {
+              void invoke("seek", { seconds: resumeAt })
+                .then(() => setPosition(resumeAt))
+                .catch((reason: unknown) => setError(String(reason)));
+            }
+          }
+
+          if (!state.ended) {
+            handledEndIndex.current = null;
+          } else if (handledEndIndex.current !== queueIndex) {
+            handledEndIndex.current = queueIndex;
+            if (repeatMode === "all" && queue.length > 0) {
+              void openQueuedMedia(queueIndex + 1 < queue.length ? queueIndex + 1 : 0);
+            } else {
+              setPosition(0);
+              setRecentMedia((items) => items.map((item) =>
+                item.path === file && item.position !== 0 ? { ...item, position: 0 } : item,
+              ));
+            }
+          }
         })
         .catch((reason: unknown) => setError(String(reason)));
     };
@@ -253,13 +355,49 @@ export default function App() {
     refresh();
     const timer = window.setInterval(refresh, 500);
     return () => window.clearInterval(timer);
-  }, [file, scrubbing]);
+  }, [file, scrubbing, queue, queueIndex, repeatMode]);
+
+  useEffect(() => {
+    if (!file || !/\.(mp3|flac|wav|m4a|aac|ogg)$/i.test(file)) {
+      setAudioArtwork(null);
+      return;
+    }
+
+    let cancelled = false;
+    let timeout = 0;
+    const loadArtwork = async () => {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          const artwork = await invoke<string | null>("get_audio_artwork");
+          if (cancelled) return;
+          if (artwork) {
+            setAudioArtwork(artwork);
+            return;
+          }
+          if (attempt === 3) setAudioArtwork(null);
+        } catch (reason) {
+          if (attempt === 3 && !cancelled) setError(`Could not load audio artwork: ${String(reason)}`);
+        }
+        await new Promise<void>((resolve) => {
+          timeout = window.setTimeout(resolve, 600);
+        });
+      }
+    };
+
+    void loadArtwork();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [file, artworkCaptureVersion]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (settingsOpen) return;
       if (event.target instanceof HTMLInputElement) return;
-      if (event.code === "Space") {
+      if (event.key === "Escape" && libraryPanel) {
+        setLibraryPanel(null);
+      } else if (event.code === "Space") {
         event.preventDefault();
         void invoke("toggle_playback").catch((reason: unknown) => setError(String(reason)));
       } else if (event.code === "ArrowLeft" || event.code === "ArrowRight") {
@@ -277,10 +415,37 @@ export default function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [position, duration, volume, settingsOpen]);
+  }, [position, duration, volume, settingsOpen, libraryPanel]);
+
+  async function playMedia(path: string, resumePosition = 0) {
+    setError(null);
+    setMediaLoading(true);
+    try {
+      if (path.startsWith("https://")) {
+        await invoke("open_youtube", { url: path });
+      } else {
+        await invoke("open_media", { path });
+      }
+      setFile(path);
+      setPosition(0);
+      setDuration(0);
+      setMediaInfo({ title: null, artist: null, album: null });
+      setAudioArtwork(null);
+      pendingResume.current = resumePosition > 0 ? resumePosition : null;
+      setArtworkCaptureVersion((version) => version + 1);
+      setRecentMedia((items) => [
+        { path, position: resumePosition, playedAt: Date.now() },
+        ...items.filter((item) => item.path !== path),
+      ].slice(0, MAX_RECENT_MEDIA));
+    } catch (reason) {
+      setError(String(reason));
+      throw reason;
+    } finally {
+      setMediaLoading(false);
+    }
+  }
 
   async function openFile() {
-    setError(null);
     try {
       const selected = await open({
         multiple: false,
@@ -290,16 +455,131 @@ export default function App() {
         }],
       });
       if (typeof selected !== "string") return;
-      setMediaLoading(true);
-      await invoke("open_media", { path: selected });
-      setFile(selected);
-      setPosition(0);
-      setDuration(0);
-      setArtworkCaptureVersion((version) => version + 1);
+      await playMedia(selected);
+      setQueue([selected]);
+      setQueueIndex(0);
+      setLibraryPanel(null);
     } catch (reason) {
       setError(String(reason));
-    } finally {
-      setMediaLoading(false);
+    }
+  }
+
+  async function enqueueMedia() {
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [{
+          name: "Media",
+          extensions: ["mp4", "mkv", "avi", "mov", "webm", "mp3", "flac", "wav", "m4a", "aac", "ogg"],
+        }],
+      });
+      const paths = Array.isArray(selected) ? selected : selected ? [selected] : [];
+      if (paths.length === 0) return;
+      if (!file) {
+        setQueue(paths);
+        setQueueIndex(0);
+        await playMedia(paths[0]);
+      } else {
+        setQueue((items) => [...items, ...paths]);
+      }
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function openQueuedMedia(index: number) {
+    const path = queue[index];
+    if (!path) return;
+    try {
+      await playMedia(path);
+      setQueueIndex(index);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function openRecentMedia(item: RecentMedia) {
+    setQueue([item.path]);
+    setQueueIndex(0);
+    setLibraryPanel(null);
+    try {
+      await playMedia(item.path, item.path.startsWith("https://") ? 0 : item.position);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  function removeQueuedMedia(index: number) {
+    if (index === queueIndex) return;
+    setQueue((items) => items.filter((_, itemIndex) => itemIndex !== index));
+    if (index < queueIndex) setQueueIndex((current) => current - 1);
+  }
+
+  function moveQueuedMedia(index: number, direction: -1 | 1) {
+    const target = index + direction;
+    if (target < 0 || target >= queue.length) return;
+    setQueue((items) => {
+      const next = [...items];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+    setQueueIndex((current) => current === index ? target : current === target ? index : current);
+  }
+
+  function playNext() {
+    if (queueIndex + 1 < queue.length) {
+      void openQueuedMedia(queueIndex + 1);
+    } else if (repeatMode === "all" && queue.length > 0) {
+      void openQueuedMedia(0);
+    }
+  }
+
+  function playPrevious() {
+    if (position > 3) {
+      void seekTo(0);
+    } else if (queueIndex > 0) {
+      void openQueuedMedia(queueIndex - 1);
+    } else if (repeatMode === "all" && queue.length > 0) {
+      void openQueuedMedia(queue.length - 1);
+    }
+  }
+
+  async function cyclePlaybackSpeed() {
+    const currentIndex = PLAYBACK_SPEEDS.indexOf(playbackSpeed);
+    const nextSpeed = PLAYBACK_SPEEDS[(currentIndex + 1) % PLAYBACK_SPEEDS.length];
+    try {
+      await invoke("set_playback_speed", { speed: nextSpeed });
+      setPlaybackSpeed(nextSpeed);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function cycleRepeatMode() {
+    const modes: RepeatMode[] = ["off", "all", "one"];
+    const nextMode = modes[(modes.indexOf(repeatMode) + 1) % modes.length];
+    try {
+      await invoke("set_repeat_one", { repeat: nextMode === "one" });
+      setRepeatMode(nextMode);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function loadSubtitles() {
+    setError(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{
+          name: "Subtitles",
+          extensions: ["srt", "ass", "ssa", "vtt", "sub", "idx"],
+        }],
+      });
+      if (typeof selected !== "string") return;
+      await invoke("load_subtitle", { path: selected });
+    } catch (reason) {
+      setError(String(reason));
     }
   }
 
@@ -337,6 +617,15 @@ export default function App() {
       setFile(url.href);
       setPosition(0);
       setDuration(0);
+      setQueue([url.href]);
+      setQueueIndex(0);
+      setMediaInfo({ title: null, artist: null, album: null });
+      setAudioArtwork(null);
+      pendingResume.current = null;
+      setRecentMedia((items) => [
+        { path: url.href, position: 0, playedAt: Date.now() },
+        ...items.filter((item) => item.path !== url.href),
+      ].slice(0, MAX_RECENT_MEDIA));
       setArtworkCaptureVersion((version) => version + 1);
       setStreamDialogOpen(false);
       setStreamUrl("");
@@ -401,13 +690,15 @@ export default function App() {
   }
 
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
-  const audioPlaying = Boolean(file && !paused && /\.(mp3|flac|wav|m4a|aac|ogg)$/i.test(file));
+  const isAudioFile = Boolean(file && /\.(mp3|flac|wav|m4a|aac|ogg)$/i.test(file));
+  const audioPlaying = isAudioFile && !paused;
   const visibleSettingsSections = SETTINGS_SECTIONS.filter((section) =>
     section.label.toLowerCase().includes(settingsSearch.trim().toLowerCase()),
   );
   const title = file?.startsWith("https://")
     ? "YouTube stream"
     : file?.split(/[\\/]/).pop() ?? "Choose a video or audio file";
+  const displayTitle = mediaInfo.title || title;
 
   return (
     <main className="app-shell">
@@ -428,7 +719,7 @@ export default function App() {
           <Icon name="chevron" size={13} />
           <span>Media</span>
           <Icon name="chevron" size={13} />
-          <strong>{file ? title : "No media selected"}</strong>
+          <strong>{file ? displayTitle : "No media selected"}</strong>
         </div>
         <div
           className="window-drag-region"
@@ -468,7 +759,7 @@ export default function App() {
         </div>
       </header>
 
-      <section className="player-stage">
+      <section className={`player-stage${isAudioFile ? " audio-stage" : ""}`}>
         {audioPlaying && (
           <div className="audio-visualizer" aria-hidden="true">
             <div className="audio-visualizer-grid">
@@ -479,6 +770,17 @@ export default function App() {
                   style={{ "--tile-index": index } as CSSProperties}
                 />
               ))}
+            </div>
+          </div>
+        )}
+        {isAudioFile && (
+          <div className={`audio-now-playing${audioArtwork ? " has-artwork" : ""}`}>
+            {audioArtwork && <img className="audio-cover-art" src={audioArtwork} alt="" />}
+            <div className="audio-track-info">
+              <strong>{displayTitle}</strong>
+              {(mediaInfo.artist || mediaInfo.album) && (
+                <span>{[mediaInfo.artist, mediaInfo.album].filter(Boolean).join(" · ")}</span>
+              )}
             </div>
           </div>
         )}
@@ -553,6 +855,81 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {libraryPanel && (
+          <div
+            className="library-panel-overlay"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setLibraryPanel(null);
+            }}
+          >
+            <section className="library-panel" role="dialog" aria-modal="true" aria-label={libraryPanel === "queue" ? "Playback queue" : "Recent media"}>
+              <header className="library-panel-heading">
+                <strong>{libraryPanel === "queue" ? "Playback queue" : "Recent media"}</strong>
+                <button onClick={() => setLibraryPanel(null)} aria-label="Close panel">
+                  <Icon name="close" size={14} />
+                </button>
+              </header>
+              {libraryPanel === "queue" ? (
+                <>
+                  <button className="library-panel-action" onClick={() => void enqueueMedia()}>
+                    <Icon name="plus" size={14} /> Add media to queue
+                  </button>
+                  {queue.length === 0 ? (
+                    <p className="library-panel-empty">The queue is empty.</p>
+                  ) : (
+                    <ol className="library-items">
+                      {queue.map((path, index) => (
+                        <li key={`${path}-${index}`} className={index === queueIndex ? "current" : ""}>
+                          <button className="library-item-main" onClick={() => void openQueuedMedia(index)}>
+                            <span>{mediaName(path)}</span>
+                            {index === queueIndex && <small>Playing</small>}
+                          </button>
+                          <div className="library-item-actions">
+                            <button onClick={() => moveQueuedMedia(index, -1)} disabled={index === 0} aria-label={`Move ${mediaName(path)} up`}>↑</button>
+                            <button onClick={() => moveQueuedMedia(index, 1)} disabled={index === queue.length - 1} aria-label={`Move ${mediaName(path)} down`}>↓</button>
+                            <button onClick={() => removeQueuedMedia(index)} disabled={index === queueIndex} aria-label={`Remove ${mediaName(path)}`}>×</button>
+                          </div>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="library-panel-toolbar">
+                    <button className="library-panel-action" onClick={() => void openFile()}>
+                      <Icon name="plus" size={14} /> Open media
+                    </button>
+                    <button className="library-text-action" onClick={() => setRecentMedia([])} disabled={recentMedia.length === 0}>
+                      Clear history
+                    </button>
+                  </div>
+                  {recentMedia.length === 0 ? (
+                    <p className="library-panel-empty">Recently played media will appear here.</p>
+                  ) : (
+                    <ol className="library-items recent-items">
+                      {recentMedia.map((item) => (
+                        <li key={item.path} className={item.path === file ? "current" : ""}>
+                          <button className="library-item-main" onClick={() => void openRecentMedia(item)}>
+                            <span>{mediaName(item.path)}</span>
+                            <small>
+                              {item.path.startsWith("https://")
+                                ? "Online video"
+                                : item.position > 0
+                                  ? `Resume at ${formatTime(item.position)}`
+                                  : new Date(item.playedAt).toLocaleDateString()}
+                            </small>
+                          </button>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </>
+              )}
+            </section>
           </div>
         )}
 
@@ -682,6 +1059,9 @@ export default function App() {
 
         <section className={`control-dock ${file ? "media-active" : ""}`} aria-label="Playback controls">
           <div className="transport-controls">
+            <button className="icon-button" disabled={!file} onClick={playPrevious} title="Previous track" aria-label="Previous track">
+              <Icon name="skip-back" size={14} />
+            </button>
             <button className="icon-button seek-button" disabled={!file} onClick={() => void seekTo(position - 10)} title="Back 10 seconds">
               <Icon name="rewind" size={15} /><small>10</small>
             </button>
@@ -696,6 +1076,9 @@ export default function App() {
             </button>
             <button className="icon-button seek-button" disabled={!file} onClick={() => void seekTo(position + 10)} title="Forward 10 seconds">
               <Icon name="forward" size={15} /><small>10</small>
+            </button>
+            <button className="icon-button" disabled={!file} onClick={playNext} title="Next track" aria-label="Next track">
+              <Icon name="skip-forward" size={14} />
             </button>
           </div>
 
@@ -729,6 +1112,30 @@ export default function App() {
           </div>
 
           <div className="audio-controls">
+            <button className="icon-button library-control" onClick={() => setLibraryPanel("queue")} title="Playback queue" aria-label={`Playback queue, ${queue.length} items`}>
+              <Icon name="queue" size={15} />
+            </button>
+            <button className="icon-button library-control" onClick={() => void enqueueMedia()} title="Add media to queue" aria-label="Add media to queue">
+              <Icon name="plus" size={15} />
+            </button>
+            <button className="icon-button library-control" onClick={() => setLibraryPanel("recent")} title="Recent media" aria-label="Recent media">
+              <Icon name="history" size={15} />
+            </button>
+            <button className="utility-control" disabled={!file} onClick={() => void cyclePlaybackSpeed()} title="Playback speed" aria-label={`Playback speed ${playbackSpeed} times`}>
+              {playbackSpeed}×
+            </button>
+            <button className={`utility-control repeat-${repeatMode}`} disabled={!file} onClick={() => void cycleRepeatMode()} title={`Repeat ${repeatMode}`} aria-label={`Repeat ${repeatMode}`}>
+              {repeatMode === "all" ? "All" : repeatMode === "one" ? "One" : "↻"}
+            </button>
+            <button
+              className="icon-button"
+              disabled={!file}
+              onClick={() => void loadSubtitles()}
+              title="Load subtitles"
+              aria-label="Load subtitles"
+            >
+              <Icon name="subtitles" size={16} />
+            </button>
             <button className="icon-button" onClick={() => void toggleMute()} title={muted ? "Unmute" : "Mute"}>
               <Icon name={muted || volume === 0 ? "mute" : "volume"} size={15} />
             </button>

@@ -10,6 +10,10 @@ libmpv for playback in a lightweight desktop app.
 | | Feature | Details |
 |---|---|---|
 | ▶️ | **Video and audio** | Play local media with libmpv. Seek, skip ±10 seconds, adjust volume, mute, and use fullscreen controls. |
+| 💬 | **External subtitles** | Load and select an external subtitle file for the current media. SRT, ASS, SSA, WebVTT, SUB, and IDX are supported. |
+| 📃 | **Queue and history** | Add multiple files to a reorderable playback queue, jump between tracks, and reopen recent media. |
+| ⏩ | **Playback options** | Adjust speed from 0.5× to 2×, repeat a track or queue, and resume recent files from their saved position. |
+| 🎧 | **Audio details** | Show available title, artist, album, and embedded cover art while playing audio. |
 | 🌐 | **YouTube** | Open public HTTPS video and Shorts links. The bundled yt-dlp resolves streams for playback in libmpv. |
 | 🎨 | **Themes** | Choose Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Your choice is saved between sessions. |
 | 🖼️ | **Adaptive color** | Album-art Adaptive uses available cover art or a YouTube thumbnail, with a teal fallback when artwork is unavailable. |
@@ -65,3 +69,9 @@ uses the bundled
 [yt-dlp Windows release](https://github.com/yt-dlp/yt-dlp) to resolve streams,
 then plays them through libmpv. Video is selected up to 1080p when available;
 the actual quality depends on the formats offered for that video.
+
+## External subtitles
+
+Start playing media, reveal the playback controls, and choose **Load subtitles**
+to select an external subtitle file. TM Player supports SRT, ASS, SSA, WebVTT,
+SUB, and IDX files; the selected subtitle is applied to the current playback.

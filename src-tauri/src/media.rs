@@ -1,7 +1,9 @@
+use base64::Engine;
 use image::DynamicImage;
 use libmpv::Mpv;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +20,11 @@ pub struct PlaybackState {
     paused: bool,
     volume: f64,
     muted: bool,
+    ended: bool,
+    path: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
 }
 
 pub struct MediaPlayer {
@@ -46,6 +53,11 @@ impl MediaPlayer {
     pub fn open(&mut self, path: &str) -> Result<(), libmpv::Error> {
         let path = escape_command_argument(path);
         self.mpv.command("loadfile", &[&path])
+    }
+
+    pub fn load_subtitle(&mut self, path: &str) -> Result<(), libmpv::Error> {
+        let path = escape_command_argument(path);
+        self.mpv.command("sub-add", &[&path, "select"])
     }
 
     pub fn open_youtube_stream(
@@ -85,7 +97,20 @@ impl MediaPlayer {
             paused: self.mpv.get_property("pause")?,
             volume: self.mpv.get_property("volume")?,
             muted: self.mpv.get_property("mute")?,
+            ended: self.mpv.get_property("eof-reached")?,
+            path: self.optional_metadata("path")?,
+            title: self.optional_metadata("media-title")?,
+            artist: self.optional_metadata("metadata/by-key/artist")?,
+            album: self.optional_metadata("metadata/by-key/album")?,
         }))
+    }
+
+    fn optional_metadata(&self, property: &str) -> Result<Option<String>, libmpv::Error> {
+        match self.mpv.get_property(property) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if is_property_unavailable(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
@@ -108,12 +133,48 @@ impl MediaPlayer {
             .map_err(|error| error.to_string())
     }
 
+    pub fn set_playback_speed(&mut self, speed: f64) -> Result<(), String> {
+        if !speed.is_finite() || !(0.25..=2.0).contains(&speed) {
+            return Err("Playback speed must be between 0.25 and 2.".to_string());
+        }
+
+        self.mpv
+            .set_property("speed", speed)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn set_repeat_one(&mut self, repeat: bool) -> Result<(), String> {
+        self.mpv
+            .set_property("loop-file", if repeat { "inf" } else { "no" })
+            .map_err(|error| error.to_string())
+    }
+
     pub fn toggle_mute(&mut self) -> Result<(), libmpv::Error> {
         let muted: bool = self.mpv.get_property("mute")?;
         self.mpv.set_property("mute", !muted)
     }
 
     pub fn capture_artwork_accent(&self) -> Result<Option<String>, String> {
+        let Some(image) = self.capture_album_art()? else {
+            return Ok(None);
+        };
+        Ok(dominant_artwork_accent(&image))
+    }
+
+    pub fn capture_artwork_data_url(&self) -> Result<Option<String>, String> {
+        let Some(image) = self.capture_album_art()? else {
+            return Ok(None);
+        };
+        let mut png = Cursor::new(Vec::new());
+        image
+            .thumbnail(640, 640)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|error| format!("Could not encode the current artwork: {error}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+        Ok(Some(format!("data:image/png;base64,{encoded}")))
+    }
+
+    fn capture_album_art(&self) -> Result<Option<DynamicImage>, String> {
         let track_count: i64 = self
             .mpv
             .get_property("track-list/count")
@@ -172,7 +233,7 @@ impl MediaPlayer {
             }
         };
 
-        Ok(dominant_artwork_accent(&image))
+        Ok(Some(image))
     }
 }
 

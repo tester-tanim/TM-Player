@@ -11,10 +11,14 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             open_media,
+            load_subtitle,
             open_youtube,
             get_adaptive_accent,
             toggle_playback,
             get_playback_state,
+            set_playback_speed,
+            set_repeat_one,
+            get_audio_artwork,
             seek,
             set_volume,
             toggle_mute
@@ -100,6 +104,23 @@ async fn open_media(
 }
 
 #[tauri::command]
+async fn load_subtitle(
+    path: String,
+    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+) -> Result<(), String> {
+    let player = Arc::clone(&*player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .load_subtitle(&path)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Subtitle loading failed: {error}"))?
+}
+
+#[tauri::command]
 async fn open_youtube(
     url: String,
     player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
@@ -137,6 +158,21 @@ async fn get_adaptive_accent(
 }
 
 #[tauri::command]
+async fn get_audio_artwork(
+    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+) -> Result<Option<String>, String> {
+    let player = Arc::clone(&*player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .capture_artwork_data_url()
+    })
+    .await
+    .map_err(|error| format!("Artwork capture failed: {error}"))?
+}
+
+#[tauri::command]
 fn toggle_playback(player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>) -> Result<(), String> {
     player
         .lock()
@@ -154,6 +190,28 @@ fn get_playback_state(
         .map_err(|_| "media player lock failed".to_string())?
         .playback_state()
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_playback_speed(
+    speed: f64,
+    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+) -> Result<(), String> {
+    player
+        .lock()
+        .map_err(|_| "media player lock failed".to_string())?
+        .set_playback_speed(speed)
+}
+
+#[tauri::command]
+fn set_repeat_one(
+    repeat: bool,
+    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+) -> Result<(), String> {
+    player
+        .lock()
+        .map_err(|_| "media player lock failed".to_string())?
+        .set_repeat_one(repeat)
 }
 
 #[tauri::command]
