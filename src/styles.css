@@ -1769,3 +1769,9 @@ kbd {
 .library-card small { color: var(--muted); font-size: 9px; letter-spacing: .08em; }
 .library-more { display: block; margin: 16px auto 0; }
 .library-empty { display: grid; justify-items: center; gap: 12px; padding: 70px 20px; color: var(--muted); font-size: 12px; }
+
+/* ---------- Lyrics + live visualizer ---------- */
+.lyrics { display: grid; gap: 5px; max-width: min(620px, 92%); margin-top: 14px; }
+.lyrics p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.35; opacity: .55; transition: all .25s ease; }
+.lyrics p.current { color: inherit; font-size: 19px; font-weight: 650; opacity: 1; text-shadow: 0 0 22px var(--accent-shadow); }
+.audio-visualizer-tile { transition: opacity .09s linear, transform .09s linear; }

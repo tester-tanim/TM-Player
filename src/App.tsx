@@ -51,6 +51,28 @@ const DEFAULT_SUBS: SubStyle = { scale: 1, pos: 100, color: "#FFFFFF" };
 const SUB_STYLE_KEY = "tm-player-sub-style";
 const PLAYLISTS_KEY = "tm-player-playlists";
 const LIBRARY_KEY = "tm-player-library-folders";
+type LyricLine = { time: number; text: string };
+
+function parseLrc(raw: string): LyricLine[] {
+  const lines: LyricLine[] = [];
+  let offset = 0;
+  for (const row of raw.split(/\r?\n/)) {
+    const offsetMatch = row.match(/^\[offset:\s*(-?\d+)\]/i);
+    if (offsetMatch) {
+      offset = Number(offsetMatch[1]) / 1000;
+      continue;
+    }
+    const stamps = [...row.matchAll(/\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g)];
+    if (stamps.length === 0) continue;
+    const text = row.replace(/\[[^\]]*\]/g, "").trim();
+    for (const stamp of stamps) {
+      const fraction = stamp[3] ? Number(`0.${stamp[3]}`) : 0;
+      lines.push({ time: Number(stamp[1]) * 60 + Number(stamp[2]) + fraction - offset, text });
+    }
+  }
+  return lines.sort((a, b) => a.time - b.time);
+}
+
 type SavedPlaylist = { name: string; items: string[] };
 type LibraryFilter = "all" | "video" | "music";
 const ASPECTS = ["auto", "16:9", "4:3", "21:9", "1:1"];
@@ -435,6 +457,10 @@ export default function App() {
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [libraryLimit, setLibraryLimit] = useState(120);
   const libraryOpenRef = useRef(false);
+  const [audioLevel, setAudioLevel] = useState<number | null>(null);
+  const [levelTick, setLevelTick] = useState(0);
+  const [lyrics, setLyrics] = useState<LyricLine[]>([]);
+  const [showLyrics, setShowLyrics] = useState(true);
   const [sidePanel, setSidePanel] = useState<SidePanel>(null);
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [videoAdjust, setVideoAdjust] = useState<VideoAdjust>(DEFAULT_VIDEO);
@@ -588,6 +614,20 @@ export default function App() {
     if (target) flashOsd(target.title);
     return true;
   }
+
+  useEffect(() => {
+    setLyrics([]);
+    if (!file || file.startsWith("https://")) return;
+    let cancelled = false;
+    void invoke<string | null>("get_lyrics", { path: file })
+      .then((raw) => {
+        if (!cancelled && raw) setLyrics(parseLrc(raw));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [file]);
 
   function savePlaylist() {
     const name = playlistName.trim();
@@ -1812,6 +1852,31 @@ export default function App() {
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
   const showAudioBackdrop = Boolean(file && !ended && !hasVisual && !mediaLoading);
   const audioPlaying = Boolean(showAudioBackdrop && !paused);
+
+  useEffect(() => {
+    if (!audioPlaying) {
+      setAudioLevel(null);
+      return;
+    }
+    let cancelled = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const level = await invoke<number | null>("get_audio_level");
+        if (cancelled) return;
+        setAudioLevel((previous) => (level === null ? null : previous === null ? level : previous * 0.5 + level * 0.5));
+        setLevelTick((tick) => tick + 1);
+      } catch {
+        if (!cancelled) setAudioLevel(null);
+      }
+      if (!cancelled) timer = window.setTimeout(() => void poll(), 90);
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [audioPlaying]);
   const audioTracks = tracks.filter((track) => track.track_type === "audio");
   const subtitleTracks = tracks.filter((track) => track.track_type === "sub");
   const hasSelectableTracks = audioTracks.length > 0 || subtitleTracks.length > 0;
@@ -1909,12 +1974,24 @@ export default function App() {
             {artwork && <div className="audio-backdrop-art" style={{ backgroundImage: `url(${artwork})` }} />}
           </div>
         )}
-        {showAudioBackdrop && (artwork || mediaInfo.title || mediaInfo.artist) && (
+        {showAudioBackdrop && (artwork || mediaInfo.title || mediaInfo.artist || (showLyrics && lyrics.length > 0)) && (
           <div className="audio-card">
             {artwork && <img className={`audio-cover ${paused ? "" : "spinning"}`} src={artwork} alt="" />}
             <strong>{mediaInfo.title || title}</strong>
             {mediaInfo.artist && <span>{mediaInfo.artist}</span>}
             {mediaInfo.album && <small>{mediaInfo.album}</small>}
+            {showLyrics && lyrics.length > 0 && (() => {
+              let current = -1;
+              for (let i = 0; i < lyrics.length && lyrics[i].time <= position; i += 1) current = i;
+              const from = Math.max(0, current - 1);
+              return (
+                <div className="lyrics" aria-live="off">
+                  {lyrics.slice(from, from + 5).map((line, offset) => (
+                    <p key={from + offset} className={from + offset === current ? "current" : ""}>{line.text || "♪"}</p>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         )}
         {file && !ended && !mediaLoading && (
@@ -1935,14 +2012,30 @@ export default function App() {
             aria-hidden="true"
           />
         )}
-        {audioPlaying && !artwork && (
+        {audioPlaying && !artwork && !(showLyrics && lyrics.length > 0) && (
           <div className="audio-visualizer" aria-hidden="true">
             <div className="audio-visualizer-grid">
               {Array.from({ length: 25 }, (_, index) => (
                 <span
                   key={index}
                   className="audio-visualizer-tile"
-                  style={{ "--tile-index": index } as CSSProperties}
+                  style={
+                    {
+                      "--tile-index": index,
+                      ...(audioLevel !== null
+                        ? (() => {
+                            const column = index % 5;
+                            const row = Math.floor(index / 5);
+                            const columnLevel = Math.min(
+                              1,
+                              audioLevel * 1.7 * (0.62 + 0.38 * Math.abs(Math.sin(column * 1.7 + levelTick * 0.35))),
+                            );
+                            const lit = columnLevel > (4 - row) / 5;
+                            return { animation: "none", opacity: lit ? 0.95 : 0.12, transform: `scale(${lit ? 0.9 : 0.6})` };
+                          })()
+                        : {}),
+                    } as CSSProperties
+                  }
                 />
               ))}
             </div>
@@ -2807,6 +2900,12 @@ export default function App() {
               <button className="dock-popover-item" onClick={() => openSidePanel("subs")}>
                 <span>Subtitle style…</span>
               </button>
+              {lyrics.length > 0 && (
+                <button className="dock-popover-item" onClick={() => setShowLyrics((show) => !show)}>
+                  <span>Synced lyrics</span>
+                  <small>{showLyrics ? "On" : "Off"}</small>
+                </button>
+              )}
               {chapters.length > 0 && (
                 <button className="dock-popover-item" onClick={() => openSidePanel("chapters")}>
                   <span>Chapters</span>

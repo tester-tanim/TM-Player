@@ -128,6 +128,7 @@ pub struct MediaPlayer {
     expected_entry_id: Option<i64>,
     ended: bool,
     last_error: Option<String>,
+    eq_filter: String,
 }
 
 #[derive(Clone)]
@@ -207,6 +208,7 @@ impl MediaPlayer {
             expected_entry_id: None,
             ended: false,
             last_error: None,
+            eq_filter: String::new(),
         })
     }
 
@@ -602,9 +604,51 @@ impl MediaPlayer {
             format!("lavfi=[{}]", bands.join(","))
         };
 
+        self.eq_filter = filter;
+        self.apply_audio_filters()
+    }
+
+    /// Applies the equalizer plus a level meter used by the audio visualizer.
+    fn apply_audio_filters(&mut self) -> Result<(), String> {
+        const LEVEL_FILTER: &str = "@viz:lavfi=[astats=metadata=1:reset=1]";
+        let with_meter = if self.eq_filter.is_empty() {
+            LEVEL_FILTER.to_string()
+        } else {
+            format!("{},{LEVEL_FILTER}", self.eq_filter)
+        };
+        if self.mpv.set_property("af", with_meter.as_str()).is_ok() {
+            return Ok(());
+        }
+        // Fall back to the equalizer alone if the meter filter is unavailable.
         self.mpv
-            .set_property("af", filter.as_str())
+            .set_property("af", self.eq_filter.as_str())
             .map_err(|error| error.to_string())
+    }
+
+    /// Current output loudness from 0.0 (silence) to 1.0, if the meter is active.
+    pub fn audio_level(&self) -> Option<f64> {
+        let raw: String = self
+            .mpv
+            .get_property("af-metadata/viz/lavfi.astats.Overall.RMS_level")
+            .ok()?;
+        let db = if raw.contains("inf") {
+            -90.0
+        } else {
+            raw.trim().parse::<f64>().ok()?
+        };
+        Some(((db + 60.0) / 60.0).clamp(0.0, 1.0))
+    }
+
+    /// Reads a synced-lyrics `.lrc` file stored next to the media file.
+    pub fn read_lyrics(media_path: &str) -> Option<String> {
+        let path = Path::new(media_path).with_extension("lrc");
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > 1_000_000 {
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Some(text.trim_start_matches(char::from_u32(0xFEFF).unwrap_or(' ')).to_string())
     }
 
     /// Saves the current frame (with subtitles) to Pictures/TM Player and returns the path.
@@ -1402,6 +1446,38 @@ mod tests {
     }
 
     #[test]
+    fn level_meter_reports_loudness_for_a_generated_tone() {
+        let mpv = libmpv::Mpv::with_initializer(|init| {
+            init.set_property("vo", "null")?;
+            init.set_property("ao", "null")?;
+            Ok(())
+        })
+        .expect("headless mpv initializes");
+        let mut player = MediaPlayer {
+            mpv,
+            expected_entry_id: None,
+            ended: false,
+            last_error: None,
+            eq_filter: String::new(),
+        };
+        player.set_equalizer(&[0.0; 10]).expect("filters apply");
+        player
+            .mpv
+            .command("loadfile", &["av://lavfi:sine=frequency=440:duration=5"])
+            .expect("loads generated tone");
+        let mut level = None;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            level = player.audio_level();
+            if level.is_some() {
+                break;
+            }
+        }
+        let level = level.expect("meter exposes a level");
+        assert!(level > 0.2, "expected an audible level, got {level}");
+    }
+
+    #[test]
     fn load_file_node_command_and_event_drain_work_with_libmpv() {
         let mpv = libmpv::Mpv::with_initializer(|init| {
             init.set_property("vo", "null")?;
@@ -1414,6 +1490,7 @@ mod tests {
             expected_entry_id: None,
             ended: false,
             last_error: None,
+            eq_filter: String::new(),
         };
         let entry_id = player
             .load_file(

@@ -126,6 +126,8 @@ fn main() {
             set_equalizer,
             set_ab_loop,
             get_chapters,
+            get_audio_level,
+            get_lyrics,
             set_video_adjust,
             set_subtitle_style,
             take_screenshot,
@@ -573,6 +575,26 @@ async fn set_subtitle_style(
     })
     .await
     .map_err(|error| format!("Subtitle style update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn get_audio_level(state: tauri::State<'_, AppState>) -> Result<Option<f64>, String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .audio_level())
+    })
+    .await
+    .map_err(|error| format!("Level read failed: {error}"))?
+}
+
+#[tauri::command]
+async fn get_lyrics(path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || MediaPlayer::read_lyrics(&path))
+        .await
+        .map_err(|error| format!("Lyrics lookup failed: {error}"))
 }
 
 #[tauri::command]
