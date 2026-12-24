@@ -49,6 +49,10 @@ type SubStyle = { scale: number; pos: number; color: string };
 const DEFAULT_VIDEO: VideoAdjust = { brightness: 0, contrast: 0, saturation: 0, gamma: 0, rotate: 0, zoom: 0, aspect: "auto" };
 const DEFAULT_SUBS: SubStyle = { scale: 1, pos: 100, color: "#FFFFFF" };
 const SUB_STYLE_KEY = "tm-player-sub-style";
+const PLAYLISTS_KEY = "tm-player-playlists";
+const LIBRARY_KEY = "tm-player-library-folders";
+type SavedPlaylist = { name: string; items: string[] };
+type LibraryFilter = "all" | "video" | "music";
 const ASPECTS = ["auto", "16:9", "4:3", "21:9", "1:1"];
 const SUB_COLORS = ["#FFFFFF", "#FFE066", "#7CF5FF", "#9DFF8A", "#FF9AD5"];
 const SLEEP_OPTIONS = [15, 30, 60];
@@ -301,7 +305,9 @@ type IconName =
   | "loop"
   | "moon"
   | "pin"
-  | "mini";
+  | "mini"
+  | "bookmark"
+  | "search";
 
 function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }) {
   const paths: Record<IconName, ReactNode> = {
@@ -334,6 +340,8 @@ function Icon({ name, size = 16, className }: { name: IconName; size?: number; c
     moon: <path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z" />,
     pin: <><path d="M12 17v5" /><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3z" /></>,
     mini: <><rect x="3" y="4" width="18" height="16" rx="2" /><rect x="11" y="12" width="8" height="6" rx="1" fill="currentColor" /></>,
+    bookmark: <path d="M6 3h12v18l-6-4-6 4z" />,
+    search: <><circle cx="11" cy="11" r="7" /><path d="m20 20-3.500-3.500" /></>,
     folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
     camera: <><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z" /><circle cx="12" cy="13" r="3.500" /></>,
     clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
@@ -416,6 +424,17 @@ export default function App() {
   const [updateMessage, setUpdateMessage] = useState("");
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const pendingUpdateRef = useRef<Update | null>(null);
+  const [playlists, setPlaylists] = useState<SavedPlaylist[]>(() => readJson<SavedPlaylist[]>(PLAYLISTS_KEY, []));
+  const [playlistsView, setPlaylistsView] = useState(false);
+  const [playlistName, setPlaylistName] = useState("");
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [libraryFolders, setLibraryFolders] = useState<string[]>(() => readJson<string[]>(LIBRARY_KEY, []));
+  const [libraryItems, setLibraryItems] = useState<string[]>([]);
+  const [libraryScanning, setLibraryScanning] = useState(false);
+  const [libraryQuery, setLibraryQuery] = useState("");
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
+  const [libraryLimit, setLibraryLimit] = useState(120);
+  const libraryOpenRef = useRef(false);
   const [sidePanel, setSidePanel] = useState<SidePanel>(null);
   const [chapters, setChapters] = useState<Chapter[]>([]);
   const [videoAdjust, setVideoAdjust] = useState<VideoAdjust>(DEFAULT_VIDEO);
@@ -501,6 +520,7 @@ export default function App() {
   sidePanelRef.current = sidePanel;
   abLoopRef.current = abLoop;
   chaptersRef.current = chapters;
+  libraryOpenRef.current = libraryOpen;
   sleepAfterTrackRef.current = sleepAfterTrack;
   hasVisualRef.current = hasVisual;
   subDelayRef.current = subDelay;
@@ -567,6 +587,74 @@ export default function App() {
     void seekTo(target ? target.time : direction > 0 ? now : 0);
     if (target) flashOsd(target.title);
     return true;
+  }
+
+  function savePlaylist() {
+    const name = playlistName.trim();
+    if (!name || queueRef.current.length === 0) return;
+    const next = [{ name, items: queueRef.current }, ...playlists.filter((item) => item.name !== name)];
+    setPlaylists(next);
+    writeJson(PLAYLISTS_KEY, next);
+    setPlaylistName("");
+    flashOsd(`Saved playlist “${name}”`);
+  }
+
+  function deletePlaylist(name: string) {
+    const next = playlists.filter((item) => item.name !== name);
+    setPlaylists(next);
+    writeJson(PLAYLISTS_KEY, next);
+  }
+
+  async function loadPlaylist(playlist: SavedPlaylist) {
+    if (playlist.items.length === 0) return;
+    setPlaylistsView(false);
+    await openMediaPath(playlist.items[0], { items: playlist.items, index: 0 });
+  }
+
+  async function scanLibrary(folders = libraryFolders) {
+    if (folders.length === 0) {
+      setLibraryItems([]);
+      return;
+    }
+    setLibraryScanning(true);
+    try {
+      const results = await Promise.all(
+        folders.map((folder) => invoke<string[]>("list_media_folder", { path: folder, recursive: true }).catch(() => [])),
+      );
+      const merged = Array.from(new Set(results.flat())).sort((a, b) => fileName(a).toLowerCase().localeCompare(fileName(b).toLowerCase()));
+      setLibraryItems(merged);
+    } finally {
+      setLibraryScanning(false);
+    }
+  }
+
+  async function addLibraryFolder() {
+    try {
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected !== "string" || libraryFolders.includes(selected)) return;
+      const next = [...libraryFolders, selected];
+      setLibraryFolders(next);
+      writeJson(LIBRARY_KEY, next);
+      await scanLibrary(next);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  function removeLibraryFolder(folder: string) {
+    const next = libraryFolders.filter((item) => item !== folder);
+    setLibraryFolders(next);
+    writeJson(LIBRARY_KEY, next);
+    void scanLibrary(next);
+  }
+
+  function toggleLibrary() {
+    setLibraryOpen((open) => {
+      if (!open) void scanLibrary();
+      return !open;
+    });
+    setSettingsOpen(false);
+    setLibraryLimit(120);
   }
 
   function openSidePanel(panel: Exclude<SidePanel, null>) {
@@ -1242,6 +1330,9 @@ export default function App() {
         } else if (settingsOpen) {
           event.preventDefault();
           setSettingsOpen(false);
+        } else if (libraryOpenRef.current) {
+          event.preventDefault();
+          setLibraryOpen(false);
         } else if (sidePanelRef.current) {
           event.preventDefault();
           setSidePanel(null);
@@ -1254,7 +1345,7 @@ export default function App() {
         }
         return;
       }
-      if (settingsOpen || streamDialogOpen) return;
+      if (settingsOpen || streamDialogOpen || libraryOpenRef.current) return;
       revealHud();
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
@@ -1739,7 +1830,7 @@ export default function App() {
           <span className="brand-mark" aria-hidden="true">TM</span>
           <span className="brand-name">TM Player</span>
         </div>
-        <button className="nav-tab active" onClick={openFile}>
+        <button className={`nav-tab ${libraryOpen ? "active" : ""}`} onClick={toggleLibrary}>
           <span className="library-glyph">▤</span>
           Library
         </button>
@@ -2128,6 +2219,14 @@ export default function App() {
                 >
                   <Icon name={repeat === "one" ? "repeat-one" : "repeat"} size={14} />
                 </button>
+                <button
+                  className={`icon-button ${playlistsView ? "selected" : ""}`}
+                  onClick={() => setPlaylistsView((view) => !view)}
+                  title="Saved playlists"
+                  aria-pressed={playlistsView}
+                >
+                  <Icon name="bookmark" size={14} />
+                </button>
                 <button className="icon-button" onClick={() => void openFolder()} title="Open folder as playlist">
                   <Icon name="folder" size={14} />
                 </button>
@@ -2142,7 +2241,40 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <ol className="queue-list">
+            {playlistsView && (
+              <div className="playlists-view">
+                <form
+                  className="playlist-save"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    savePlaylist();
+                  }}
+                >
+                  <input
+                    value={playlistName}
+                    onChange={(event) => setPlaylistName(event.currentTarget.value)}
+                    placeholder="Name this queue…"
+                    aria-label="Playlist name"
+                  />
+                  <button className="open-button" type="submit" disabled={!playlistName.trim() || queue.length === 0}>Save</button>
+                </form>
+                {playlists.length === 0 && <p className="queue-empty">No saved playlists yet. Build a queue, name it and save it.</p>}
+                <ul className="playlist-list">
+                  {playlists.map((playlist) => (
+                    <li key={playlist.name}>
+                      <button className="queue-item" onClick={() => void loadPlaylist(playlist)}>
+                        <span className="queue-name">{playlist.name}</span>
+                        <small className="chapter-time">{playlist.items.length} files</small>
+                      </button>
+                      <button className="queue-remove" style={{ opacity: 1 }} onClick={() => deletePlaylist(playlist.name)} aria-label={`Delete ${playlist.name}`}>
+                        <Icon name="trash" size={12} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <ol className="queue-list" hidden={playlistsView}>
               {queue.length === 0 && <li className="queue-empty">Nothing queued. Open or drop several files to build a playlist.</li>}
               {queue.map((item, index) => (
                 <li key={`${item}-${index}`} className={index === queueIndex ? "current" : ""}>
@@ -2231,6 +2363,131 @@ export default function App() {
               </div>
             </form>
           </div>
+        )}
+
+        {libraryOpen && (
+          <section className="library-screen" aria-label="Media library">
+            <header className="library-header">
+              <strong>Library</strong>
+              <label className="library-search">
+                <Icon name="search" size={13} />
+                <input
+                  type="search"
+                  placeholder="Search your media"
+                  value={libraryQuery}
+                  onChange={(event) => {
+                    setLibraryQuery(event.currentTarget.value);
+                    setLibraryLimit(120);
+                  }}
+                  aria-label="Search library"
+                />
+              </label>
+              <div className="chip-row flush">
+                {(["all", "video", "music"] as const).map((kind) => (
+                  <button
+                    key={kind}
+                    className={`eq-preset ${libraryFilter === kind ? "selected" : ""}`}
+                    onClick={() => {
+                      setLibraryFilter(kind);
+                      setLibraryLimit(120);
+                    }}
+                  >
+                    {kind === "all" ? "All" : kind === "video" ? "Videos" : "Music"}
+                  </button>
+                ))}
+              </div>
+              <button className="about-secondary-button" onClick={() => void addLibraryFolder()}>Add folder</button>
+              <button className="about-secondary-button" onClick={() => void scanLibrary()} disabled={libraryScanning}>
+                {libraryScanning ? "Scanning…" : "Rescan"}
+              </button>
+              <button className="icon-button" onClick={() => setLibraryOpen(false)} aria-label="Close library">
+                <Icon name="close" size={14} />
+              </button>
+            </header>
+            {(() => {
+              const query = libraryQuery.trim().toLowerCase();
+              const filtered = libraryItems.filter(
+                (item) =>
+                  (libraryFilter === "all" || (libraryFilter === "music") === isAudioPath(item)) &&
+                  (!query || item.toLowerCase().includes(query)),
+              );
+              return (
+                <div className="library-body">
+                  {libraryFolders.length > 0 && (
+                    <div className="library-folders">
+                      {libraryFolders.map((folder) => (
+                        <span key={folder} className="library-folder" title={folder}>
+                          {fileName(folder) || folder}
+                          <button onClick={() => removeLibraryFolder(folder)} aria-label={`Remove ${folder}`}>×</button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {libraryFolders.length === 0 ? (
+                    <div className="library-empty">
+                      <Icon name="folder" size={30} />
+                      <p>Add the folders where you keep your videos and music.</p>
+                      <button className="open-button" onClick={() => void addLibraryFolder()}>
+                        <Icon name="plus" size={15} /> Add folder
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="library-actions">
+                        <span>{filtered.length} items</span>
+                        <button
+                          className="about-secondary-button"
+                          disabled={filtered.length === 0}
+                          onClick={() => {
+                            setLibraryOpen(false);
+                            void openMediaPath(filtered[0], { items: filtered, index: 0 });
+                          }}
+                        >
+                          Play all
+                        </button>
+                        <button
+                          className="about-secondary-button"
+                          disabled={filtered.length === 0}
+                          onClick={() => {
+                            const mixed = [...filtered].sort(() => Math.random() - 0.5);
+                            setLibraryOpen(false);
+                            void openMediaPath(mixed[0], { items: mixed, index: 0 });
+                          }}
+                        >
+                          Shuffle
+                        </button>
+                      </div>
+                      <div className="library-grid">
+                        {filtered.slice(0, libraryLimit).map((item) => (
+                          <button
+                            key={item}
+                            className="library-card"
+                            title={item}
+                            onClick={() => {
+                              setLibraryOpen(false);
+                              void openMediaPath(item, { items: filtered, index: filtered.indexOf(item) });
+                            }}
+                          >
+                            <span className="library-thumb">
+                              <Icon name={isAudioPath(item) ? "music" : "video"} size={22} />
+                            </span>
+                            <strong>{fileStem(item)}</strong>
+                            <small>{fileName(item).split(".").pop()?.toUpperCase()}</small>
+                          </button>
+                        ))}
+                      </div>
+                      {filtered.length > libraryLimit && (
+                        <button className="about-secondary-button library-more" onClick={() => setLibraryLimit((limit) => limit + 240)}>
+                          Show more ({filtered.length - libraryLimit} left)
+                        </button>
+                      )}
+                      {filtered.length === 0 && !libraryScanning && <p className="queue-empty">Nothing matches.</p>}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+          </section>
         )}
 
         {settingsOpen && (
