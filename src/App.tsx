@@ -1639,7 +1639,7 @@ export default function App() {
                 </div>
               </div>
             )}
-            <p className="welcome-hint">Press <kbd>?</kbd> for keyboard shortcuts</p>
+            <p className="welcome-hint">TM Player v{appVersion} · Press <kbd>?</kbd> for keyboard shortcuts</p>
           </div>
         )}
         {file && ended && !mediaLoading && (
