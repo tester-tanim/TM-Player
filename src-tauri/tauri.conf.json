@@ -46,7 +46,33 @@
       "../mpv-dev/libmpv-2.dll": "libmpv-2.dll",
       "resources/yt-dlp": "resources/yt-dlp"
     },
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "fileAssociations": [
+      {
+        "ext": [
+          "mp4",
+          "mkv",
+          "avi",
+          "mov",
+          "webm",
+          "m4v",
+          "wmv",
+          "flv",
+          "ts",
+          "mp3",
+          "flac",
+          "wav",
+          "m4a",
+          "aac",
+          "ogg",
+          "opus",
+          "wma"
+        ],
+        "name": "Media file",
+        "description": "Video and audio file",
+        "role": "Viewer"
+      }
+    ]
   },
   "plugins": {
     "updater": {

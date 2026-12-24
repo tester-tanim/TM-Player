@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 struct AppState {
     player: Arc<Mutex<MediaPlayer>>,
@@ -27,6 +27,59 @@ struct YoutubeOpenResult {
     accent: Option<String>,
 }
 
+const MEDIA_EXTENSIONS: [&str; 17] = [
+    "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mp3", "flac", "wav", "m4a",
+    "aac", "ogg", "opus", "wma",
+];
+
+fn is_media_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn collect_media(directory: &std::path::Path, recursive: bool, depth: u32, out: &mut Vec<String>) {
+    if out.len() >= 20_000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if recursive && depth < 8 {
+                collect_media(&path, recursive, depth + 1, out);
+            }
+        } else if is_media_file(&path) {
+            out.push(path.to_string_lossy().into_owned());
+        }
+    }
+}
+
+/// Lists media files in a folder (or the folder containing a file), sorted by name.
+#[tauri::command]
+async fn list_media_folder(path: String, recursive: bool) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let given = PathBuf::from(&path);
+        let directory = if given.is_dir() {
+            given
+        } else {
+            given
+                .parent()
+                .map(PathBuf::from)
+                .ok_or_else(|| "Could not find the containing folder.".to_string())?
+        };
+        let mut files = Vec::new();
+        collect_media(&directory, recursive, 0, &mut files);
+        files.sort_by_key(|file| file.to_lowercase());
+        Ok(files)
+    })
+    .await
+    .map_err(|error| format!("Folder scan failed: {error}"))?
+}
+
 fn find_initial_cli_file() -> Option<String> {
     std::env::args_os()
         .skip(1)
@@ -37,11 +90,26 @@ fn find_initial_cli_file() -> Option<String> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            let opened = args
+                .iter()
+                .skip(1)
+                .map(PathBuf::from)
+                .find(|path| path.is_file());
+            if let Some(path) = opened {
+                let _ = app.emit("open-external", path.to_string_lossy().into_owned());
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .invoke_handler(tauri::generate_handler![
             take_initial_file,
+            list_media_folder,
             open_media,
             open_youtube,
             get_adaptive_accent,

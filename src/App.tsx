@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type R
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { check, type Update } from "@tauri-apps/plugin-updater";
@@ -282,7 +283,8 @@ type IconName =
   | "music"
   | "video"
   | "clock"
-  | "camera";
+  | "camera"
+  | "folder";
 
 function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }) {
   const paths: Record<IconName, ReactNode> = {
@@ -310,6 +312,7 @@ function Icon({ name, size = 16, className }: { name: IconName; size?: number; c
     trash: <><path d="M4 7h16M10 11v6m4-6v6M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12M9 7V4h6v3" /></>,
     music: <><path d="M9 18V5l11-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="17" cy="16" r="3" /></>,
     video: <><rect x="3" y="5" width="14" height="14" rx="2" /><path d="m17 10 4-2.500v9L17 14" /></>,
+    folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
     camera: <><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z" /><circle cx="12" cy="13" r="3.500" /></>,
     clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
   };
@@ -762,12 +765,20 @@ export default function App() {
     void invoke<string | null>("take_initial_file")
       .then((initialPath) => {
         if (active && initialPath) {
-          void openMediaPath(initialPath);
+          void playWithSiblings(initialPath);
         }
       })
       .catch((reason: unknown) => {
         if (active) setError(String(reason));
       });
+
+    let unlistenExternal: (() => void) | undefined;
+    void listen<string>("open-external", (event) => {
+      if (active) void playWithSiblings(event.payload);
+    }).then((unlisten) => {
+      if (active) unlistenExternal = unlisten;
+      else unlisten();
+    });
 
     let unlistenDrop: (() => void) | undefined;
     void getCurrentWebview()
@@ -784,7 +795,15 @@ export default function App() {
           if (candidates.length > 0) {
             void openMediaPath(candidates[0], { items: candidates, index: 0 });
           } else if (payload.paths.length > 0) {
-            setError("Unsupported file type. Drop a supported video or audio file.");
+            void invoke<string[]>("list_media_folder", { path: payload.paths[0], recursive: false })
+              .then((files) => {
+                if (files.length > 0 && !/\.[a-z0-9]{1,5}$/i.test(payload.paths[0])) {
+                  void openMediaPath(files[0], { items: files, index: 0 });
+                } else {
+                  setError("Unsupported file type. Drop a supported video or audio file or a folder.");
+                }
+              })
+              .catch(() => setError("Unsupported file type. Drop a supported video or audio file or a folder."));
           }
         }
       })
@@ -799,6 +818,7 @@ export default function App() {
     return () => {
       active = false;
       unlistenDrop?.();
+      unlistenExternal?.();
       window.clearTimeout(stageClickTimerRef.current);
       window.clearTimeout(hudTimerRef.current);
     };
@@ -1177,6 +1197,37 @@ export default function App() {
       }
     } finally {
       endMediaLoad();
+    }
+  }
+
+  async function playWithSiblings(path: string) {
+    try {
+      const siblings = await invoke<string[]>("list_media_folder", { path, recursive: false });
+      const index = siblings.findIndex((item) => item.toLowerCase() === path.toLowerCase());
+      if (index >= 0 && siblings.length > 1) {
+        await openMediaPath(path, { items: siblings, index });
+        return;
+      }
+    } catch {
+      // Fall back to playing just the one file.
+    }
+    await openMediaPath(path);
+  }
+
+  async function openFolder() {
+    setError(null);
+    try {
+      const selected = await open({ directory: true, multiple: false });
+      if (typeof selected !== "string") return;
+      const files = await invoke<string[]>("list_media_folder", { path: selected, recursive: false });
+      if (files.length === 0) {
+        setError("No supported media files found in that folder.");
+        return;
+      }
+      await openMediaPath(files[0], { items: files, index: 0 });
+      flashOsd(`Queued ${files.length} files`);
+    } catch (reason) {
+      setError(String(reason));
     }
   }
 
@@ -1602,11 +1653,15 @@ export default function App() {
             <div className="welcome-mark" aria-hidden="true">TM</div>
             <p className="eyebrow">YOUR MEDIA, YOUR WAY</p>
             <h1>Ready when you are.</h1>
-            <p className="welcome-subtitle">Open files, drop a whole folder's worth of media, or paste a YouTube link.</p>
+            <p className="welcome-subtitle">Open files or a whole folder, drop them in, or paste a YouTube link.</p>
             <div className="welcome-actions">
               <button className="open-button" onClick={openFile}>
                 <Icon name="plus" size={16} />
                 Open media
+              </button>
+              <button className="welcome-secondary-button" onClick={() => void openFolder()}>
+                <Icon name="folder" size={15} />
+                Open folder
               </button>
               <button className="welcome-secondary-button" onClick={showStreamDialog}>
                 <Icon name="video" size={15} />
@@ -1712,6 +1767,9 @@ export default function App() {
                   title={`Repeat: ${repeat} (R)`}
                 >
                   <Icon name={repeat === "one" ? "repeat-one" : "repeat"} size={14} />
+                </button>
+                <button className="icon-button" onClick={() => void openFolder()} title="Open folder as playlist">
+                  <Icon name="folder" size={14} />
                 </button>
                 <button className="icon-button" onClick={() => void addToQueue()} title="Add files">
                   <Icon name="plus" size={14} />
