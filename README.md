@@ -23,11 +23,19 @@ may warn on first run because the installers are not Authenticode-signed.
 |---|---|---|
 | ▶️ | **Video and audio** | Play local media with libmpv. Seek, skip ±10 seconds, adjust volume, mute, and use fullscreen controls. Hover the timeline to preview the time under the cursor. |
 | 📃 | **Play queue** | Open or drop several files to build a queue. Next/previous, shuffle, repeat (off, queue, or one track), auto-advance, and a queue panel to jump, remove, or add files. |
+| 📁 | **Folders and library** | Open a whole folder as a playlist, drop a folder in, or build a Library from folders you choose (searchable, filter videos/music, Play all / Shuffle). Opening a file from Explorer queues the rest of its folder. |
+| 🔖 | **Saved playlists** | Name and save the current queue, then reload it later. |
 | 🕘 | **Recents and resume** | The welcome screen lists recently played files. Local files longer than a minute resume where you stopped. |
 | ⏩ | **Playback options** | Speed from 0.5× to 2×, switch audio tracks, and pick subtitle tracks. |
 | 💬 | **Subtitles** | Choose embedded subtitle tracks, load an external SRT, ASS, SSA, VTT, or SUB file, and nudge subtitle timing in 0.1 s steps. |
 | 🎚️ | **Equalizer** | 10-band equalizer (31 Hz to 16 kHz) with Flat, Bass boost, Treble boost, Vocal, Rock, Pop, and Classical presets. Saved between sessions. |
 | 📸 | **Screenshots** | Save the current frame, with subtitles, to `Pictures\TM Player`. |
+| 🔁 | **A-B loop and sleep timer** | Loop a section with markers on the timeline. Pause after 15, 30 or 60 minutes, or at the end of the current track. |
+| 🪟 | **Mini player** | Always-on-top toggle and a compact floating mini player. |
+| 🎞️ | **Chapters** | Chapter markers on the timeline, chapter names on hover, a chapter list, and `Shift` + `←`/`→` to jump. |
+| 🎛️ | **Video and subtitle tuning** | Brightness, contrast, saturation, gamma, zoom, rotation, aspect ratio, and subtitle size, position and color. |
+| 🎶 | **Visualizer and lyrics** | The audio visualizer reacts to the real output level. Synced lyrics show from a `.lrc` file next to the song (same name). |
+| 📱 | **Phone remote** | Optional, off by default: control playback from a phone on the same Wi-Fi with a PIN (Settings → Phone remote). |
 | 🎧 | **Audio details** | Show title, artist, album, and embedded cover art while playing audio. |
 | 🌐 | **YouTube** | Open public HTTPS video and Shorts links. The bundled yt-dlp resolves streams for playback in libmpv. |
 | 🎨 | **Themes** | Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Saved between sessions. |
@@ -57,6 +65,8 @@ Press `?` in the app to see this list.
 | `0`–`9` | Jump to 0–90% of the media |
 | `Q` | Show or hide the queue |
 | `S` / `R` | Shuffle / cycle repeat mode |
+| `L` | A-B loop: set A, set B, clear |
+| `Shift` + `←` / `→` | Previous / next chapter |
 | `C` | Save a screenshot |
 | `Z` / `X` | Subtitles 0.1 s earlier / later |
 
@@ -102,6 +112,21 @@ configured directory.
 
 The first installer build may download the NSIS and WiX bundling tools. Allow
 network access for that initial build.
+
+## Opening files from Windows
+
+The installer registers TM Player for common video and audio types, so it
+appears under **Open with**. Opening a file queues the other media in the same
+folder, and opening another file while TM Player is running plays it in the
+existing window instead of starting a second copy.
+
+## Phone remote
+
+Turn it on in **Settings → Phone remote**. TM Player shows a link and a
+six-digit PIN. Open the link on a phone connected to the same Wi-Fi to get
+play/pause, seek, next/previous, volume and mute. The remote is off every time
+the app starts, every request needs the PIN, and it only works on your local
+network. Windows may ask you to allow the firewall prompt for private networks.
 
 ## YouTube playback
 
