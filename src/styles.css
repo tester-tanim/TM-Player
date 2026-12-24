@@ -1775,3 +1775,10 @@ kbd {
 .lyrics p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.35; opacity: .55; transition: all .25s ease; }
 .lyrics p.current { color: inherit; font-size: 19px; font-weight: 650; opacity: 1; text-shadow: 0 0 22px var(--accent-shadow); }
 .audio-visualizer-tile { transition: opacity .09s linear, transform .09s linear; }
+
+/* ---------- Phone remote ---------- */
+.remote-box { display: grid; gap: 6px; margin-top: 14px; padding: 14px; border: 1px solid var(--panel-border); border-radius: 12px; }
+.remote-box span { color: var(--muted); font-size: 9px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; }
+.remote-box code { overflow-wrap: anywhere; font-size: 12px; user-select: all; }
+.remote-pin { font-size: 26px !important; letter-spacing: .3em; font-weight: 700; }
+.remote-box .about-secondary-button { justify-self: start; margin-top: 6px; }

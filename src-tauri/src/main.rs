@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod media;
+mod remote;
 
 use media::{
     current_unix_secs, Chapter, resolve_youtube_stream, store_cached_youtube_stream, youtube_artwork_accent,
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
 struct AppState {
+    remote: remote::RemoteServer,
     player: Arc<Mutex<MediaPlayer>>,
     latest_load_id: Arc<AtomicU64>,
     initial_file: Mutex<Option<String>>,
@@ -128,6 +130,10 @@ fn main() {
             get_chapters,
             get_audio_level,
             get_lyrics,
+            remote_start,
+            remote_stop,
+            remote_status,
+            remote_set_state,
             set_video_adjust,
             set_subtitle_style,
             take_screenshot,
@@ -148,6 +154,7 @@ fn main() {
             let window_id = None;
 
             app.manage(AppState {
+                remote: remote::RemoteServer::default(),
                 player: Arc::new(Mutex::new(MediaPlayer::new(window_id)?)),
                 latest_load_id: Arc::new(AtomicU64::new(0)),
                 initial_file: Mutex::new(find_initial_cli_file()),
@@ -595,6 +602,29 @@ async fn get_lyrics(path: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || MediaPlayer::read_lyrics(&path))
         .await
         .map_err(|error| format!("Lyrics lookup failed: {error}"))
+}
+
+#[tauri::command]
+fn remote_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<remote::RemoteInfo, String> {
+    state.remote.start(app)
+}
+
+#[tauri::command]
+fn remote_stop(state: tauri::State<'_, AppState>) {
+    state.remote.stop();
+}
+
+#[tauri::command]
+fn remote_status(state: tauri::State<'_, AppState>) -> Option<remote::RemoteInfo> {
+    state.remote.status()
+}
+
+#[tauri::command]
+fn remote_set_state(json: String, state: tauri::State<'_, AppState>) {
+    state.remote.set_state(json);
 }
 
 #[tauri::command]

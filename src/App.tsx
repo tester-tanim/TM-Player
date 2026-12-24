@@ -206,13 +206,15 @@ type Theme =
   | "light"
   | "adaptive";
 
-type SettingsSection = "appearance" | "audio" | "shortcuts" | "updates" | "about";
+type SettingsSection = "appearance" | "audio" | "remote" | "shortcuts" | "updates" | "about";
+type RemoteInfo = { url: string; pin: string; port: number };
 type UpdateStatus = "idle" | "checking" | "available" | "downloading" | "ready" | "uptodate" | "error";
 
 const THEME_STORAGE_KEY = "tm-player-theme";
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
   { id: "audio", label: "Audio equalizer" },
+  { id: "remote", label: "Phone remote" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
   { id: "updates", label: "Updates" },
   { id: "about", label: "About" },
@@ -457,6 +459,9 @@ export default function App() {
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>("all");
   const [libraryLimit, setLibraryLimit] = useState(120);
   const libraryOpenRef = useRef(false);
+  const [remote, setRemote] = useState<RemoteInfo | null>(null);
+  const [remoteError, setRemoteError] = useState("");
+  const remoteActiveRef = useRef(false);
   const [audioLevel, setAudioLevel] = useState<number | null>(null);
   const [levelTick, setLevelTick] = useState(0);
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
@@ -495,6 +500,7 @@ export default function App() {
   const speedRef = useRef(1);
   const queueOpenRef = useRef(false);
   const sidePanelRef = useRef<SidePanel>(null);
+  const mediaInfoRef = useRef<{ title: string | null }>({ title: null });
   const hasVisualRef = useRef(true);
   const subDelayRef = useRef(0);
   const osdTimerRef = useRef(0);
@@ -546,6 +552,7 @@ export default function App() {
   sidePanelRef.current = sidePanel;
   abLoopRef.current = abLoop;
   chaptersRef.current = chapters;
+  mediaInfoRef.current = mediaInfo;
   libraryOpenRef.current = libraryOpen;
   sleepAfterTrackRef.current = sleepAfterTrack;
   hasVisualRef.current = hasVisual;
@@ -628,6 +635,73 @@ export default function App() {
       cancelled = true;
     };
   }, [file]);
+
+  remoteActiveRef.current = remote !== null;
+
+  async function toggleRemote() {
+    setRemoteError("");
+    try {
+      if (remote) {
+        await invoke("remote_stop");
+        setRemote(null);
+      } else {
+        setRemote(await invoke<RemoteInfo>("remote_start"));
+      }
+    } catch (reason) {
+      setRemoteError(String(reason));
+    }
+  }
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void listen<{ cmd: string; value: number | null }>("remote-command", (event) => {
+      const { cmd, value } = event.payload;
+      if (cmd === "toggle") void togglePlayOrReplay();
+      else if (cmd === "next") void playNext();
+      else if (cmd === "prev") void playPrevious();
+      else if (cmd === "seek" && value !== null) void seekTo(value);
+      else if (cmd === "seekby" && value !== null) void seekTo(positionRef.current + value);
+      else if (cmd === "volume" && value !== null) void changeVolume(value);
+      else if (cmd === "mute") void toggleMute();
+      else if (cmd === "fullscreen") void toggleFullscreen();
+      else if (cmd === "shuffle") toggleShuffle();
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    void invoke<RemoteInfo | null>("remote_status").then((info) => {
+      if (active && info) setRemote(info);
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!remote) return;
+    const push = () => {
+      const current = fileRef.current;
+      const info = mediaInfoRef.current;
+      void invoke("remote_set_state", {
+        json: JSON.stringify({
+          title: current ? info.title || (current.startsWith("https://") ? "YouTube stream" : fileStem(current)) : null,
+          position: positionRef.current,
+          duration: durationRef.current,
+          paused: pausedRef.current,
+          volume: volumeRef.current,
+          muted: mutedRef.current,
+          queueIndex: queueIndexRef.current,
+          queueLength: queueRef.current.length,
+        }),
+      }).catch(() => {});
+    };
+    push();
+    const timer = window.setInterval(push, 700);
+    return () => window.clearInterval(timer);
+  }, [remote]);
 
   function savePlaylist() {
     const name = playlistName.trim();
@@ -2694,6 +2768,44 @@ export default function App() {
                         </label>
                       ))}
                     </div>
+                  </section>
+                )}
+
+                {settingsSection === "remote" && (
+                  <section aria-labelledby="remote-heading">
+                    <h2 id="remote-heading">Phone remote</h2>
+                    <p className="settings-description">
+                      Control playback from a phone or tablet on the same Wi-Fi. It is off by default, needs a PIN, and stops when you quit TM Player.
+                    </p>
+                    <div className="about-diagnostic-row">
+                      <div>
+                        <strong>{remote ? "Remote is on" : "Remote is off"}</strong>
+                        <p>
+                          {remote
+                            ? "Open the address below on your phone. Windows may ask to allow TM Player through the firewall; allow it for private networks only."
+                            : "Turn it on to get an address and PIN."}
+                        </p>
+                      </div>
+                      <button className="about-secondary-button" onClick={() => void toggleRemote()}>
+                        {remote ? "Turn off" : "Turn on"}
+                      </button>
+                    </div>
+                    {remote && (
+                      <div className="remote-box">
+                        <span>Address</span>
+                        <code>{remote.url}?pin={remote.pin}</code>
+                        <span>PIN</span>
+                        <code className="remote-pin">{remote.pin}</code>
+                        <button
+                          className="about-secondary-button"
+                          onClick={() => void navigator.clipboard.writeText(`${remote.url}?pin=${remote.pin}`).then(() => flashOsd("Link copied"))}
+                        >
+                          Copy link
+                        </button>
+                      </div>
+                    )}
+                    {remoteError && <p className="stream-error" role="alert">{remoteError}</p>}
+                    <p className="panel-note">Anyone on your network who has the link and PIN can control playback. Don't enable this on public Wi-Fi.</p>
                   </section>
                 )}
 
