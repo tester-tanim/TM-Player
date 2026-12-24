@@ -5,6 +5,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { LogicalSize } from "@tauri-apps/api/dpi";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 
@@ -39,7 +40,9 @@ type PlaybackState = {
   album: string | null;
 };
 
-type DockPopover = "speed" | "tracks" | null;
+type DockPopover = "speed" | "tracks" | "tools" | null;
+type AbLoop = { a: number | null; b: number | null };
+const SLEEP_OPTIONS = [15, 30, 60];
 
 const MEDIA_EXTENSIONS = [
   "mp4",
@@ -284,7 +287,12 @@ type IconName =
   | "video"
   | "clock"
   | "camera"
-  | "folder";
+  | "folder"
+  | "more"
+  | "loop"
+  | "moon"
+  | "pin"
+  | "mini";
 
 function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }) {
   const paths: Record<IconName, ReactNode> = {
@@ -312,6 +320,11 @@ function Icon({ name, size = 16, className }: { name: IconName; size?: number; c
     trash: <><path d="M4 7h16M10 11v6m4-6v6M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12M9 7V4h6v3" /></>,
     music: <><path d="M9 18V5l11-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="17" cy="16" r="3" /></>,
     video: <><rect x="3" y="5" width="14" height="14" rx="2" /><path d="m17 10 4-2.500v9L17 14" /></>,
+    more: <><circle cx="5" cy="12" r="1.600" fill="currentColor" /><circle cx="12" cy="12" r="1.600" fill="currentColor" /><circle cx="19" cy="12" r="1.600" fill="currentColor" /></>,
+    loop: <><path d="M17 2l4 4-4 4" /><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4" /><path d="M21 13v2a3 3 0 0 1-3 3H3" /></>,
+    moon: <path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z" />,
+    pin: <><path d="M12 17v5" /><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3z" /></>,
+    mini: <><rect x="3" y="4" width="18" height="16" rx="2" /><rect x="11" y="12" width="8" height="6" rx="1" fill="currentColor" /></>,
     folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
     camera: <><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z" /><circle cx="12" cy="13" r="3.500" /></>,
     clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
@@ -394,6 +407,15 @@ export default function App() {
   const [updateMessage, setUpdateMessage] = useState("");
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const pendingUpdateRef = useRef<Update | null>(null);
+  const [abLoop, setAbLoop] = useState<AbLoop>({ a: null, b: null });
+  const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
+  const [sleepAfterTrack, setSleepAfterTrack] = useState(false);
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const [miniMode, setMiniMode] = useState(false);
+  const abLoopRef = useRef<AbLoop>({ a: null, b: null });
+  const sleepTimerRef = useRef(0);
+  const sleepAfterTrackRef = useRef(false);
+  const miniRestoreRef = useRef<{ maximized: boolean; width: number; height: number; onTop: boolean } | null>(null);
   const [subDelay, setSubDelay] = useState(0);
   const [mediaInfo, setMediaInfo] = useState<{ title: string | null; artist: string | null; album: string | null }>({
     title: null,
@@ -461,6 +483,8 @@ export default function App() {
   repeatRef.current = repeat;
   speedRef.current = speed;
   queueOpenRef.current = queueOpen;
+  abLoopRef.current = abLoop;
+  sleepAfterTrackRef.current = sleepAfterTrack;
   hasVisualRef.current = hasVisual;
   subDelayRef.current = subDelay;
 
@@ -474,6 +498,104 @@ export default function App() {
     }, 120);
     return () => window.clearTimeout(timer);
   }, [eqGains]);
+
+  async function cycleAbLoop() {
+    if (!fileRef.current || endedRef.current) return;
+    const current = abLoopRef.current;
+    let next: AbLoop;
+    if (current.a === null) {
+      next = { a: positionRef.current, b: null };
+      flashOsd(`Loop start A ${formatTime(next.a!)}`);
+    } else if (current.b === null) {
+      if (positionRef.current <= current.a + 0.5) {
+        flashOsd("Pick point B later in the media");
+        return;
+      }
+      next = { a: current.a, b: positionRef.current };
+      flashOsd(`Looping ${formatTime(next.a!)} → ${formatTime(next.b!)}`);
+    } else {
+      next = { a: null, b: null };
+      flashOsd("A-B loop off");
+    }
+    setAbLoop(next);
+    try {
+      await invoke("set_ab_loop", next.a !== null && next.b !== null ? next : { a: null, b: null });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  function setSleepTimer(minutes: number | null, afterTrack = false) {
+    window.clearTimeout(sleepTimerRef.current);
+    setSleepAfterTrack(afterTrack);
+    if (minutes === null) {
+      setSleepEndsAt(null);
+      flashOsd(afterTrack ? "Sleep: stop after this track" : "Sleep timer off");
+      return;
+    }
+    setSleepEndsAt(Date.now() + minutes * 60_000);
+    flashOsd(`Sleep timer: ${minutes} min`);
+    sleepTimerRef.current = window.setTimeout(() => {
+      setSleepEndsAt(null);
+      if (!pausedRef.current) void invoke("toggle_playback").catch(() => {});
+      flashOsd("Sleep timer: paused");
+    }, minutes * 60_000);
+  }
+
+  async function toggleAlwaysOnTop(next = !alwaysOnTop) {
+    try {
+      await appWindow?.setAlwaysOnTop(next);
+      setAlwaysOnTop(next);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function toggleMiniMode() {
+    if (!appWindow) return;
+    try {
+      if (!miniMode) {
+        const maximized = await appWindow.isMaximized();
+        const scale = await appWindow.scaleFactor();
+        const size = await appWindow.innerSize();
+        miniRestoreRef.current = {
+          maximized,
+          width: size.width / scale,
+          height: size.height / scale,
+          onTop: alwaysOnTop,
+        };
+        if (await appWindow.isFullscreen()) await appWindow.setFullscreen(false);
+        if (maximized) await appWindow.unmaximize();
+        await appWindow.setMinSize(new LogicalSize(320, 200));
+        await appWindow.setSize(new LogicalSize(460, 300));
+        await appWindow.setAlwaysOnTop(true);
+        setAlwaysOnTop(true);
+        setMiniMode(true);
+        setActivePopover(null);
+        setQueueOpen(false);
+      } else {
+        const restore = miniRestoreRef.current;
+        setMiniMode(false);
+        await appWindow.setAlwaysOnTop(restore?.onTop ?? false);
+        setAlwaysOnTop(restore?.onTop ?? false);
+        await appWindow.setMinSize(new LogicalSize(720, 480));
+        if (restore?.maximized) {
+          await appWindow.maximize();
+        } else if (restore) {
+          await appWindow.setSize(new LogicalSize(restore.width, restore.height));
+        }
+      }
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  useEffect(() => {
+    if (abLoopRef.current.a !== null || abLoopRef.current.b !== null) {
+      setAbLoop({ a: null, b: null });
+      void invoke("set_ab_loop", { a: null, b: null }).catch(() => {});
+    }
+  }, [file]);
 
   async function changeSubDelay(next: number) {
     const bounded = Math.max(-60, Math.min(60, Math.round(next * 10) / 10));
@@ -659,6 +781,11 @@ export default function App() {
   function handleMediaEnded() {
     const current = fileRef.current;
     if (current) saveResume(current, null);
+    if (sleepAfterTrackRef.current) {
+      setSleepAfterTrack(false);
+      flashOsd("Sleep timer: stopped after this track");
+      return;
+    }
     if (repeatRef.current === "one") {
       void replayCurrentMedia();
       return;
@@ -1103,6 +1230,8 @@ export default function App() {
         toggleShuffle();
       } else if (event.key.toLowerCase() === "r") {
         cycleRepeat();
+      } else if (event.key.toLowerCase() === "l") {
+        void cycleAbLoop();
       } else if (event.key.toLowerCase() === "c") {
         void captureScreenshot();
       } else if (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "x") {
@@ -1523,7 +1652,7 @@ export default function App() {
     : file?.split(/[\\/]/).pop() ?? "Choose a video or audio file";
 
   return (
-    <main className="app-shell">
+    <main className={`app-shell ${miniMode ? "mini" : ""}`}>
       <header className="topbar">
         <div className="brand-group" data-tauri-drag-region>
           <span className="brand-mark" aria-hidden="true">TM</span>
@@ -1719,6 +1848,14 @@ export default function App() {
           <div className="media-loading" role="status">
             <span className="media-loading-spinner" aria-hidden="true" />
             <span>Opening media…</span>
+          </div>
+        )}
+        {miniMode && (
+          <div className="mini-bar" data-tauri-drag-region>
+            <span data-tauri-drag-region>{title}</span>
+            <button className="icon-button" onClick={() => void toggleMiniMode()} title="Exit mini player" aria-label="Exit mini player">
+              <Icon name="restore" size={13} />
+            </button>
           </div>
         )}
         {error && <div className="error-toast" role="alert">{error}</div>}
@@ -2001,6 +2138,7 @@ export default function App() {
                       <div className="settings-detail-row"><span>Jump to 0–90%</span><kbd>0 – 9</kbd></div>
                       <div className="settings-detail-row"><span>Queue panel</span><kbd>Q</kbd></div>
                       <div className="settings-detail-row"><span>Shuffle / repeat</span><kbd>S / R</kbd></div>
+                      <div className="settings-detail-row"><span>A-B loop (set A, set B, clear)</span><kbd>L</kbd></div>
                       <div className="settings-detail-row"><span>Screenshot</span><kbd>C</kbd></div>
                       <div className="settings-detail-row"><span>Subtitle delay −/+ 0.1s</span><kbd>Z / X</kbd></div>
                       <div className="settings-detail-row"><span>This list</span><kbd>?</kbd></div>
@@ -2165,6 +2303,35 @@ export default function App() {
               )}
             </div>
           )}
+          {activePopover === "tools" && (
+            <div className="dock-popover tools-popover" role="menu" aria-label="Player tools">
+              <div className="dock-popover-title">Tools</div>
+              <button className="dock-popover-item" onClick={() => void cycleAbLoop()}>
+                <span>A-B loop</span>
+                <small>
+                  {abLoop.a === null ? "Set A (L)" : abLoop.b === null ? "Set B (L)" : "Clear (L)"}
+                </small>
+              </button>
+              <button className="dock-popover-item" onClick={() => void toggleAlwaysOnTop()}>
+                <span>Always on top</span>
+                <small>{alwaysOnTop ? "On" : "Off"}</small>
+              </button>
+              <button className="dock-popover-item" onClick={() => void toggleMiniMode()}>
+                <span>Mini player</span>
+                <small>{miniMode ? "On" : "Off"}</small>
+              </button>
+              <div className="dock-popover-title">
+                Sleep timer{sleepEndsAt ? ` · until ${new Date(sleepEndsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : sleepAfterTrack ? " · after this track" : ""}
+              </div>
+              <div className="chip-row">
+                <button className={`eq-preset ${!sleepEndsAt && !sleepAfterTrack ? "selected" : ""}`} onClick={() => setSleepTimer(null)}>Off</button>
+                {SLEEP_OPTIONS.map((minutes) => (
+                  <button key={minutes} className="eq-preset" onClick={() => setSleepTimer(minutes)}>{minutes} min</button>
+                ))}
+                <button className={`eq-preset ${sleepAfterTrack ? "selected" : ""}`} onClick={() => setSleepTimer(null, true)}>End of track</button>
+              </div>
+            </div>
+          )}
           <div className="transport-controls">
             <button className="icon-button" disabled={!file} onClick={() => void playPrevious()} title="Previous (P)" aria-label="Previous">
               <Icon name="prev" size={15} />
@@ -2206,6 +2373,20 @@ export default function App() {
           >
             {hoverSeek && duration > 0 && !ended && (
               <div className="seek-tooltip" style={{ left: `${hoverSeek.left}%` }}>{formatTime(hoverSeek.time)}</div>
+            )}
+            {abLoop.a !== null && duration > 0 && (
+              <>
+                {abLoop.b !== null && (
+                  <span
+                    className="ab-range"
+                    style={{ left: `${(abLoop.a / duration) * 100}%`, width: `${((abLoop.b - abLoop.a) / duration) * 100}%` }}
+                  />
+                )}
+                <span className="ab-marker" style={{ left: `${(abLoop.a / duration) * 100}%` }} title="A" />
+                {abLoop.b !== null && (
+                  <span className="ab-marker" style={{ left: `${(abLoop.b / duration) * 100}%` }} title="B" />
+                )}
+              </>
             )}
             <input
               className="seek-slider"
@@ -2294,6 +2475,15 @@ export default function App() {
               aria-label="Take screenshot"
             >
               <Icon name="camera" size={15} />
+            </button>
+            <button
+              className={`icon-button ${activePopover === "tools" || abLoop.a !== null || sleepEndsAt || sleepAfterTrack || alwaysOnTop ? "selected" : ""}`}
+              onClick={() => setActivePopover((current) => (current === "tools" ? null : "tools"))}
+              title="More tools"
+              aria-label="More tools"
+              aria-expanded={activePopover === "tools"}
+            >
+              <Icon name="more" size={15} />
             </button>
             <button
               className={`icon-button ${queueOpen ? "selected" : ""}`}

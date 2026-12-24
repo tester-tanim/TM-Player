@@ -124,6 +124,7 @@ fn main() {
             set_subtitle_track,
             set_subtitle_delay,
             set_equalizer,
+            set_ab_loop,
             take_screenshot,
             set_muted,
             toggle_mute
@@ -498,6 +499,23 @@ async fn take_screenshot(state: tauri::State<'_, AppState>) -> Result<String, St
     })
     .await
     .map_err(|error| format!("Screenshot failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_ab_loop(
+    a: Option<f64>,
+    b: Option<f64>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_ab_loop(a, b)
+    })
+    .await
+    .map_err(|error| format!("Loop update failed: {error}"))?
 }
 
 #[tauri::command]

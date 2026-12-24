@@ -1587,3 +1587,52 @@ kbd {
   line-height: 1.5;
   white-space: pre-wrap;
 }
+
+/* ---------- Tools, A-B loop, mini player ---------- */
+.tools-popover { min-width: 230px; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 8px 8px; }
+.ab-marker {
+  position: absolute;
+  top: 50%;
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: var(--accent-highlight);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.ab-range {
+  position: absolute;
+  top: 50%;
+  height: 4px;
+  background: color-mix(in srgb, var(--accent-highlight) 45%, transparent);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.app-shell.mini .topbar { display: none; }
+.app-shell.mini .now-playing,
+.app-shell.mini .queue-panel,
+.app-shell.mini .time-display,
+.app-shell.mini .volume-slider,
+.app-shell.mini .speed-button,
+.app-shell.mini .fullscreen-button,
+.app-shell.mini .open-small,
+.app-shell.mini .welcome-hint,
+.app-shell.mini .recents { display: none; }
+.app-shell.mini .control-dock { width: calc(100% - 16px); bottom: 8px; padding: 0 8px; gap: 6px; }
+.app-shell.mini .audio-cover { width: min(110px, 30vh); }
+.app-shell.mini .audio-card strong { font-size: 13px; }
+.mini-bar {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 12px;
+  background: linear-gradient(var(--panel), transparent);
+  font-size: 11px;
+}
+.mini-bar span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -621,6 +621,24 @@ impl MediaPlayer {
         Ok(path_str)
     }
 
+    /// Sets (or clears, with `None`) the A-B repeat section.
+    pub fn set_ab_loop(&mut self, a: Option<f64>, b: Option<f64>) -> Result<(), String> {
+        for value in [a, b].into_iter().flatten() {
+            if !value.is_finite() || value < 0.0 {
+                return Err("Loop points must be non-negative numbers".to_string());
+            }
+        }
+        let apply = |this: &mut Self, name: &str, value: Option<f64>| -> Result<(), String> {
+            match value {
+                Some(seconds) => this.mpv.set_property(name, seconds),
+                None => this.mpv.set_property(name, "no"),
+            }
+            .map_err(|error| error.to_string())
+        };
+        apply(self, "ab-loop-a", a)?;
+        apply(self, "ab-loop-b", b)
+    }
+
     pub fn set_muted(&mut self, muted: bool) -> Result<(), libmpv::Error> {
         self.mpv.set_property("mute", muted)
     }
