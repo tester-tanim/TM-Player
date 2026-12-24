@@ -75,3 +75,18 @@ the actual quality depends on the formats offered for that video.
 Start playing media, reveal the playback controls, and choose **Load subtitles**
 to select an external subtitle file. TM Player supports SRT, ASS, SSA, WebVTT,
 SUB, and IDX files; the selected subtitle is applied to the current playback.
+
+## Releases and in-app updates
+
+TM Player updates itself from GitHub Releases (Settings → Updates, plus a check on startup and every 6 hours). Update packages are signed with Tauri's minisign key; the public key is in `src-tauri/tauri.conf.json`.
+
+One-time setup: in the GitHub repo go to **Settings → Secrets and variables → Actions** and add `TAURI_SIGNING_PRIVATE_KEY` (full contents of `~/.tauri/tm-player-updater.key`, kept out of the repo) and, if the key has a password, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+
+To publish a version, push the code, then tag it:
+
+```powershell
+git tag -a v0.4.0 -m "TM Player 0.4.0"
+git push origin v0.4.0
+```
+
+The `Windows release` workflow syncs the version number from the tag, builds the NSIS `.exe` and `.msi` installers, signs the updater package and publishes a GitHub Release with `latest.json` and `SHA256SUMS.txt`. Installed copies of the app then offer the update.

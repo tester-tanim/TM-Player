@@ -4,6 +4,8 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 
 type MediaTrack = {
   id: number;
@@ -165,13 +167,15 @@ type Theme =
   | "light"
   | "adaptive";
 
-type SettingsSection = "appearance" | "audio" | "shortcuts" | "about";
+type SettingsSection = "appearance" | "audio" | "shortcuts" | "updates" | "about";
+type UpdateStatus = "idle" | "checking" | "available" | "downloading" | "ready" | "uptodate" | "error";
 
 const THEME_STORAGE_KEY = "tm-player-theme";
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
   { id: "audio", label: "Audio equalizer" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
+  { id: "updates", label: "Updates" },
   { id: "about", label: "About" },
 ];
 const THEME_OPTIONS: { value: Theme; label: string; swatch: string }[] = [
@@ -380,6 +384,13 @@ export default function App() {
   const [shuffle, setShuffle] = useState<boolean>(() => readJson(SHUFFLE_KEY, false));
   const [repeat, setRepeat] = useState<RepeatMode>(() => readJson<RepeatMode>(REPEAT_KEY, "off"));
   const [recents, setRecents] = useState<RecentItem[]>(() => readJson<RecentItem[]>(RECENTS_KEY, []));
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
+  const [updateNotes, setUpdateNotes] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const [updateMessage, setUpdateMessage] = useState("");
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const pendingUpdateRef = useRef<Update | null>(null);
   const [subDelay, setSubDelay] = useState(0);
   const [mediaInfo, setMediaInfo] = useState<{ title: string | null; artist: string | null; album: string | null }>({
     title: null,
@@ -470,6 +481,64 @@ export default function App() {
       setError(String(reason));
     }
   }
+
+  async function checkForUpdates(silent: boolean) {
+    if (!isTauri()) return;
+    setUpdateStatus((current) => (current === "downloading" || current === "ready" ? current : "checking"));
+    try {
+      const update = await check();
+      if (update) {
+        pendingUpdateRef.current = update;
+        setUpdateVersion(update.version);
+        setUpdateNotes(update.body ?? null);
+        setUpdateBannerDismissed(false);
+        setUpdateStatus("available");
+        setUpdateMessage("");
+      } else {
+        setUpdateStatus("uptodate");
+        setUpdateMessage("You're on the latest version.");
+      }
+    } catch (reason) {
+      setUpdateStatus(silent ? "idle" : "error");
+      setUpdateMessage(silent ? "" : `Could not check for updates: ${String(reason)}`);
+    }
+  }
+
+  async function installUpdate() {
+    const update = pendingUpdateRef.current;
+    if (!update) return;
+    setUpdateStatus("downloading");
+    setUpdateProgress(0);
+    let total = 0;
+    let received = 0;
+    try {
+      await update.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          total = event.data.contentLength ?? 0;
+        } else if (event.event === "Progress") {
+          received += event.data.chunkLength;
+          if (total > 0) setUpdateProgress(Math.min(100, (received / total) * 100));
+        } else if (event.event === "Finished") {
+          setUpdateProgress(100);
+        }
+      });
+      setUpdateStatus("ready");
+      await relaunch();
+    } catch (reason) {
+      setUpdateStatus("error");
+      setUpdateMessage(`Update failed: ${String(reason)}`);
+    }
+  }
+
+  useEffect(() => {
+    if (!isTauri() || import.meta.env.DEV) return;
+    const first = window.setTimeout(() => void checkForUpdates(true), 5000);
+    const repeat = window.setInterval(() => void checkForUpdates(true), 6 * 60 * 60 * 1000);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(repeat);
+    };
+  }, []);
 
   async function loadSubtitleFile() {
     setActivePopover(null);
@@ -1598,6 +1667,21 @@ export default function App() {
           </div>
         )}
         {error && <div className="error-toast" role="alert">{error}</div>}
+        {(updateStatus === "available" || updateStatus === "downloading") && !updateBannerDismissed && (
+          <div className="update-banner" role="status">
+            <strong>
+              {updateStatus === "downloading" ? `Downloading update… ${Math.round(updateProgress)}%` : `TM Player ${updateVersion} is available`}
+            </strong>
+            {updateStatus === "downloading" ? (
+              <span className="update-bar"><i style={{ width: `${updateProgress}%` }} /></span>
+            ) : (
+              <>
+                <button className="update-install" onClick={() => void installUpdate()}>Update &amp; restart</button>
+                <button className="update-later" onClick={() => setUpdateBannerDismissed(true)}>Later</button>
+              </>
+            )}
+          </div>
+        )}
         {osd && file && (
           <div key={osd.key} className="osd" role="status" aria-live="polite">{osd.text}</div>
         )}
@@ -1863,6 +1947,40 @@ export default function App() {
                       <div className="settings-detail-row"><span>Subtitle delay −/+ 0.1s</span><kbd>Z / X</kbd></div>
                       <div className="settings-detail-row"><span>This list</span><kbd>?</kbd></div>
                     </div>
+                  </section>
+                )}
+
+                {settingsSection === "updates" && (
+                  <section aria-labelledby="updates-heading">
+                    <h2 id="updates-heading">Updates</h2>
+                    <p className="settings-description">
+                      TM Player checks GitHub for new versions on startup and every few hours. Updates are signed and verified.
+                    </p>
+                    <div className="about-diagnostic-row">
+                      <div>
+                        <strong>Current version {appVersion}</strong>
+                        <p>
+                          {updateStatus === "checking" && "Checking for updates…"}
+                          {updateStatus === "available" && `Version ${updateVersion} is available.`}
+                          {updateStatus === "downloading" && `Downloading… ${Math.round(updateProgress)}%`}
+                          {updateStatus === "ready" && "Update installed. Restarting…"}
+                          {(updateStatus === "uptodate" || updateStatus === "error") && updateMessage}
+                          {updateStatus === "idle" && "Not checked yet."}
+                        </p>
+                      </div>
+                      {updateStatus === "available" ? (
+                        <button className="about-secondary-button" onClick={() => void installUpdate()}>Update &amp; restart</button>
+                      ) : (
+                        <button
+                          className="about-secondary-button"
+                          disabled={updateStatus === "checking" || updateStatus === "downloading"}
+                          onClick={() => void checkForUpdates(false)}
+                        >
+                          Check for updates
+                        </button>
+                      )}
+                    </div>
+                    {updateStatus === "available" && updateNotes && <pre className="update-notes">{updateNotes}</pre>}
                   </section>
                 )}
 

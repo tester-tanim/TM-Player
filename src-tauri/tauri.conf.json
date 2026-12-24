@@ -22,7 +22,12 @@
         "maximized": true,
         "decorations": false,
         "transparent": true,
-        "backgroundColor": [0, 0, 0, 0]
+        "backgroundColor": [
+          0,
+          0,
+          0,
+          0
+        ]
       }
     ],
     "security": {
@@ -40,6 +45,18 @@
     "resources": {
       "../mpv-dev/libmpv-2.dll": "libmpv-2.dll",
       "resources/yt-dlp": "resources/yt-dlp"
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEEzQUM4OTY3OEFCMDc1NzgKUldSNGRiQ0taNG1zbyt3MVVpQmRkclQ3Ui9xbjllOTRYY0VpMnZjUHJhK0tLUitHYUNPL0toVWwK",
+      "endpoints": [
+        "https://github.com/tester-tanim/TM-Player/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
     }
   }
 }

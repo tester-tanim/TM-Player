@@ -1540,3 +1540,50 @@ kbd {
 .audio-card strong { max-width: min(560px, 90%); overflow: hidden; font-size: 18px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .audio-card span { color: var(--accent-highlight); font-size: 13px; }
 .audio-card small { color: var(--muted); font-size: 11px; }
+
+/* ---------- Updates ---------- */
+.update-banner {
+  position: absolute;
+  z-index: 8;
+  right: 18px;
+  top: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px 9px 16px;
+  border: 1px solid var(--accent-border);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 12px 34px rgba(0,0,0,.4);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  font-size: 11px;
+  animation: queue-in .25s ease both;
+}
+.update-install, .update-later {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.update-install { color: var(--accent-contrast); background: var(--accent); }
+.update-install:hover { background: var(--accent-highlight); }
+.update-later { color: var(--muted); background: transparent; }
+.update-later:hover { color: inherit; background: rgba(255,255,255,.08); }
+.update-bar { width: 120px; height: 4px; overflow: hidden; border-radius: 999px; background: var(--timeline-track); }
+.update-bar i { display: block; height: 100%; background: var(--accent); transition: width .2s ease; }
+.update-notes {
+  max-height: 180px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--panel-border);
+  border-radius: 10px;
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
