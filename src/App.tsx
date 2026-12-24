@@ -1,8 +1,24 @@
-import { useEffect, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+
+type MediaTrack = {
+  id: number;
+  track_type: "audio" | "sub" | string;
+  title: string | null;
+  lang: string | null;
+  codec: string | null;
+  selected: boolean;
+};
+
+type YoutubeOpenResult = {
+  opened: boolean;
+  title: string | null;
+  accent: string | null;
+};
 
 type PlaybackState = {
   position: number;
@@ -10,7 +26,132 @@ type PlaybackState = {
   paused: boolean;
   volume: number;
   muted: boolean;
+  ended: boolean;
+  error: string | null;
+  has_visual: boolean;
+  speed: number;
+  tracks: MediaTrack[];
 };
+
+type DockPopover = "speed" | "tracks" | null;
+
+const MEDIA_EXTENSIONS = [
+  "mp4",
+  "mkv",
+  "avi",
+  "mov",
+  "webm",
+  "m4v",
+  "wmv",
+  "flv",
+  "ts",
+  "mp3",
+  "flac",
+  "wav",
+  "m4a",
+  "aac",
+  "ogg",
+  "opus",
+  "wma",
+];
+const AUDIO_EXTENSIONS_RE = /\.(mp3|flac|wav|m4a|aac|ogg|opus|wma)$/i;
+const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const HUD_HIDE_DELAY_MS = 2200;
+
+type RepeatMode = "off" | "all" | "one";
+type RecentItem = { path: string; at: number };
+
+const RECENTS_KEY = "tm-player-recents";
+const RESUME_KEY = "tm-player-resume";
+const SHUFFLE_KEY = "tm-player-shuffle";
+const REPEAT_KEY = "tm-player-repeat";
+const MAX_RECENTS = 8;
+const OSD_DURATION_MS = 1100;
+const EQ_KEY = "tm-player-eq";
+const EQ_BANDS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+const EQ_PRESETS: { name: string; gains: number[] }[] = [
+  { name: "Flat", gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { name: "Bass boost", gains: [7, 6, 4, 2, 0, 0, 0, 0, 0, 0] },
+  { name: "Treble boost", gains: [0, 0, 0, 0, 0, 1, 3, 5, 6, 7] },
+  { name: "Vocal", gains: [-3, -2, 0, 3, 5, 5, 3, 1, 0, -2] },
+  { name: "Rock", gains: [5, 4, 2, -1, -2, 0, 2, 4, 5, 5] },
+  { name: "Pop", gains: [-1, 2, 4, 5, 3, 0, -1, -1, 2, 3] },
+  { name: "Classical", gains: [4, 3, 2, 1, -1, -1, 0, 2, 3, 4] },
+];
+
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(key: string, value: unknown) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage errors in restricted WebView environments.
+  }
+}
+
+function fileName(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}
+
+function fileStem(path: string): string {
+  return fileName(path).replace(/\.[^.]+$/, "");
+}
+
+function isAudioPath(path: string): boolean {
+  return AUDIO_EXTENSIONS_RE.test(path);
+}
+
+function isSupportedMediaPath(path: string): boolean {
+  const extension = path.split(".").pop()?.toLowerCase() ?? "";
+  return MEDIA_EXTENSIONS.includes(extension);
+}
+
+function formatSpeed(speed: number): string {
+  const rounded = Math.round(speed * 100) / 100;
+  return `${Number.isInteger(rounded) ? rounded : rounded}×`;
+}
+
+function formatTrackLabel(track: MediaTrack): string {
+  const parts: string[] = [];
+  if (track.title) parts.push(track.title);
+  if (track.lang && (!track.title || !track.title.toLowerCase().includes(track.lang.toLowerCase()))) {
+    parts.push(track.lang.toUpperCase());
+  }
+  if (parts.length === 0) {
+    parts.push(track.track_type === "sub" ? `Subtitle ${track.id}` : `Audio ${track.id}`);
+  }
+  if (track.codec) parts.push(`(${track.codec})`);
+  return parts.join(" ");
+}
+
+function trapFocusInContainer(event: KeyboardEvent, container: HTMLElement | null) {
+  if (!container) return;
+  const focusable = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  if (focusable.length === 0) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey) {
+    if (active === first || !container.contains(active)) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (active === last || !container.contains(active)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
 
 type Theme =
   | "nothing"
@@ -21,11 +162,12 @@ type Theme =
   | "light"
   | "adaptive";
 
-type SettingsSection = "appearance" | "shortcuts" | "about";
+type SettingsSection = "appearance" | "audio" | "shortcuts" | "about";
 
 const THEME_STORAGE_KEY = "tm-player-theme";
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
+  { id: "audio", label: "Audio equalizer" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
   { id: "about", label: "About" },
 ];
@@ -43,6 +185,70 @@ function isTheme(value: string | null): value is Theme {
   return THEME_OPTIONS.some((option) => option.value === value);
 }
 
+function readStoredTheme(): Theme {
+  try {
+    const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return isTheme(storedTheme) ? storedTheme : "nothing";
+  } catch {
+    return "nothing";
+  }
+}
+
+function writeStoredTheme(theme: Theme) {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage errors in restricted WebView environments.
+  }
+}
+
+function accentContrastColor(hex: string): string {
+  if (!/^#[0-9a-f]{6}$/i.test(hex)) return "#0f171a";
+  const channels = [1, 3, 5].map((offset) => {
+    const value = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  return luminance > 0.35 ? "#0f171a" : "#ffffff";
+}
+
+function parseYoutubeUrl(raw: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+
+  const host = url.hostname.toLowerCase();
+  const isShortHost = host === "youtu.be";
+  const isYoutubeHost =
+    host === "youtube.com" ||
+    host === "www.youtube.com" ||
+    host === "m.youtube.com" ||
+    host === "music.youtube.com";
+
+  if (
+    url.protocol !== "https:" ||
+    (!isShortHost && !isYoutubeHost) ||
+    url.username !== "" ||
+    url.password !== ""
+  ) {
+    return null;
+  }
+
+  const path = url.pathname;
+  const hasVideoTarget = isShortHost
+    ? path.replace(/^\/+|\/+$/g, "").length > 0 && !path.replace(/^\/+|\/+$/g, "").includes("/")
+    : path === "/watch"
+      ? Boolean(url.searchParams.get("v")?.trim())
+      : ["/shorts/", "/live/", "/embed/"].some((prefix) =>
+          path.startsWith(prefix) && path.slice(prefix.length).replace(/^\/+|\/+$/g, "").length > 0,
+        );
+
+  return hasVideoTarget ? url : null;
+}
+
 type IconName =
   | "play"
   | "pause"
@@ -57,14 +263,26 @@ type IconName =
   | "restore"
   | "close"
   | "plus"
-  | "chevron";
+  | "chevron"
+  | "tracks"
+  | "next"
+  | "prev"
+  | "queue"
+  | "shuffle"
+  | "repeat"
+  | "repeat-one"
+  | "trash"
+  | "music"
+  | "video"
+  | "clock"
+  | "camera";
 
-function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
+function Icon({ name, size = 16, className }: { name: IconName; size?: number; className?: string }) {
   const paths: Record<IconName, ReactNode> = {
     play: <path d="m8 5 11 7-11 7z" fill="currentColor" stroke="none" />,
     pause: <path d="M8 5h3v14H8zm6 0h3v14h-3z" fill="currentColor" stroke="none" />,
-    rewind: <><path d="M3 11a9 9 0 1 1 2.6 6.4" /><path d="M3 4v7h7" /><path d="M12 8v8m0-8-2 2m2-2 2 2" /></>,
-    forward: <><path d="M21 11a9 9 0 1 0-2.6 6.4" /><path d="M21 4v7h-7" /><path d="M12 8v8m0-8-2 2m2-2 2 2" /></>,
+    rewind: <><path d="M3 11a9 9 0 1 1 2.6 6.4" /><path d="M3 4v7h7" /></>,
+    forward: <><path d="M21 11a9 9 0 1 0-2.6 6.4" /><path d="M21 4v7h-7" /></>,
     volume: <><path d="M11 5 6 9H3v6h3l5 4z" /><path d="M15 9a5 5 0 0 1 0 6m3-9a9 9 0 0 1 0 12" /></>,
     mute: <><path d="M11 5 6 9H3v6h3l5 4z" /><path d="m16 9 5 6m0-6-5 6" /></>,
     fullscreen: <><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3" /></>,
@@ -75,10 +293,23 @@ function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
     close: <path d="m6 6 12 12M18 6 6 18" />,
     plus: <path d="M12 5v14m-7-7h14" />,
     chevron: <path d="m9 18 6-6-6-6" />,
+    tracks: <><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M7 11h4m2 0h4M7 15h6" /></>,
+    next: <><path d="m6 5 9 7-9 7z" fill="currentColor" /><path d="M19 5v14" /></>,
+    prev: <><path d="m18 5-9 7 9 7z" fill="currentColor" /><path d="M5 5v14" /></>,
+    queue: <><path d="M4 6h12M4 12h12M4 18h7" /><path d="m17 14 5 3.5-5 3.5z" fill="currentColor" /></>,
+    shuffle: <><path d="M3 7h3c5 0 5 10 10 10h5M3 17h3c1.8 0 3-1 4-2.2M14 9.2C15 8 16.200 7 18 7h3" /><path d="m18 4 3 3-3 3m0 4 3 3-3 3" /></>,
+    repeat: <><path d="M4 11V9a3 3 0 0 1 3-3h13m0 0-3-3m3 3-3 3M20 13v2a3 3 0 0 1-3 3H4m0 0 3 3m-3-3 3-3" /></>,
+    "repeat-one": <><path d="M4 11V9a3 3 0 0 1 3-3h13m0 0-3-3m3 3-3 3M20 13v2a3 3 0 0 1-3 3H4m0 0 3 3m-3-3 3-3" /><path d="M11 10.500 12.500 9.500v5" /></>,
+    trash: <><path d="M4 7h16M10 11v6m4-6v6M6 7l1 12a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-12M9 7V4h6v3" /></>,
+    music: <><path d="M9 18V5l11-2v13" /><circle cx="6" cy="18" r="3" /><circle cx="17" cy="16" r="3" /></>,
+    video: <><rect x="3" y="5" width="14" height="14" rx="2" /><path d="m17 10 4-2.500v9L17 14" /></>,
+    camera: <><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z" /><circle cx="12" cy="13" r="3.500" /></>,
+    clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
   };
 
   return (
     <svg
+      className={className}
       aria-hidden="true"
       width={size}
       height={size}
@@ -107,22 +338,29 @@ function formatTime(seconds: number) {
 
 export default function App() {
   const [file, setFile] = useState<string | null>(null);
+  const [mediaTitle, setMediaTitle] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(0);
   const [paused, setPaused] = useState(true);
+  const [ended, setEnded] = useState(false);
+  const [endedError, setEndedError] = useState(false);
+  const [hasVisual, setHasVisual] = useState(true);
+  const [speed, setSpeed] = useState(1);
+  const [tracks, setTracks] = useState<MediaTrack[]>([]);
   const [volume, setVolume] = useState(70);
   const [muted, setMuted] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
+  const [hudVisible, setHudVisible] = useState(true);
+  const [dockHovered, setDockHovered] = useState(false);
+  const [activePopover, setActivePopover] = useState<DockPopover>(null);
+  const [draggingFiles, setDraggingFiles] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("appearance");
   const [settingsSearch, setSettingsSearch] = useState("");
-  const [theme, setTheme] = useState<Theme>(() => {
-    const storedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return isTheme(storedTheme) ? storedTheme : "nothing";
-  });
-  const [appVersion, setAppVersion] = useState("0.1.0");
+  const [theme, setTheme] = useState<Theme>(readStoredTheme);
+  const [appVersion, setAppVersion] = useState("0.3.0");
   const [aboutStatus, setAboutStatus] = useState("");
   const [adaptiveAccent, setAdaptiveAccent] = useState("#72d6c6");
   const [adaptiveStatus, setAdaptiveStatus] = useState("");
@@ -133,6 +371,235 @@ export default function App() {
   const [streaming, setStreaming] = useState(false);
   const appWindow = isTauri() ? getCurrentWindow() : null;
   const [isMaximized, setIsMaximized] = useState(false);
+  const [queue, setQueue] = useState<string[]>([]);
+  const [queueIndex, setQueueIndex] = useState(-1);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [shuffle, setShuffle] = useState<boolean>(() => readJson(SHUFFLE_KEY, false));
+  const [repeat, setRepeat] = useState<RepeatMode>(() => readJson<RepeatMode>(REPEAT_KEY, "off"));
+  const [recents, setRecents] = useState<RecentItem[]>(() => readJson<RecentItem[]>(RECENTS_KEY, []));
+  const [subDelay, setSubDelay] = useState(0);
+  const [eqGains, setEqGains] = useState<number[]>(() => {
+    const stored = readJson<number[]>(EQ_KEY, []);
+    return Array.isArray(stored) && stored.length === 10 ? stored : EQ_PRESETS[0].gains;
+  });
+  const [osd, setOsd] = useState<{ text: string; key: number } | null>(null);
+  const [hoverSeek, setHoverSeek] = useState<{ left: number; time: number } | null>(null);
+  const queueRef = useRef<string[]>([]);
+  const queueIndexRef = useRef(-1);
+  const shuffleRef = useRef(shuffle);
+  const repeatRef = useRef(repeat);
+  const speedRef = useRef(1);
+  const queueOpenRef = useRef(false);
+  const hasVisualRef = useRef(true);
+  const subDelayRef = useRef(0);
+  const osdTimerRef = useRef(0);
+  const osdKeyRef = useRef(0);
+  const pendingResumeRef = useRef<number | null>(null);
+  const lastResumeSaveRef = useRef(0);
+  const onEndedRef = useRef<() => void>(() => {});
+  const activeLoadsRef = useRef(0);
+  const loadRequestRef = useRef(0);
+  const controlRevisionRef = useRef(0);
+  const scrubbingRef = useRef(false);
+  const pendingSeekRef = useRef(0);
+  const positionRef = useRef(position);
+  const durationRef = useRef(duration);
+  const volumeRef = useRef(volume);
+  const mutedRef = useRef(muted);
+  const endedRef = useRef(ended);
+  const pausedRef = useRef(paused);
+  const fileRef = useRef(file);
+  const dockHoveredRef = useRef(dockHovered);
+  const streamingRef = useRef(streaming);
+  const themeRef = useRef(theme);
+  const accentPreloadedForRef = useRef<string | null>(null);
+  const hudTimerRef = useRef(0);
+  const stageClickTimerRef = useRef(0);
+  const activePopoverRef = useRef<DockPopover>(null);
+  const settingsDialogRef = useRef<HTMLElement | null>(null);
+  const streamDialogRef = useRef<HTMLFormElement | null>(null);
+  const dockRef = useRef<HTMLElement | null>(null);
+  const lastFocusBeforeModalRef = useRef<HTMLElement | null>(null);
+
+  positionRef.current = position;
+  durationRef.current = duration;
+  volumeRef.current = volume;
+  mutedRef.current = muted;
+  endedRef.current = ended;
+  pausedRef.current = paused;
+  fileRef.current = file;
+  dockHoveredRef.current = dockHovered;
+  streamingRef.current = streaming;
+  themeRef.current = theme;
+  activePopoverRef.current = activePopover;
+  queueRef.current = queue;
+  queueIndexRef.current = queueIndex;
+  shuffleRef.current = shuffle;
+  repeatRef.current = repeat;
+  speedRef.current = speed;
+  queueOpenRef.current = queueOpen;
+  hasVisualRef.current = hasVisual;
+  subDelayRef.current = subDelay;
+
+  useEffect(() => writeJson(SHUFFLE_KEY, shuffle), [shuffle]);
+  useEffect(() => writeJson(REPEAT_KEY, repeat), [repeat]);
+  useEffect(() => {
+    writeJson(EQ_KEY, eqGains);
+    if (!isTauri()) return;
+    const timer = window.setTimeout(() => {
+      void invoke("set_equalizer", { gains: eqGains }).catch((reason: unknown) => setError(String(reason)));
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [eqGains]);
+
+  async function changeSubDelay(next: number) {
+    const bounded = Math.max(-60, Math.min(60, Math.round(next * 10) / 10));
+    setSubDelay(bounded);
+    try {
+      await invoke("set_subtitle_delay", { seconds: bounded });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function captureScreenshot() {
+    if (!fileRef.current || !hasVisualRef.current) {
+      flashOsd("Nothing to capture");
+      return;
+    }
+    try {
+      await invoke<string>("take_screenshot");
+      flashOsd("Screenshot saved to Pictures/TM Player");
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  function flashOsd(text: string) {
+    window.clearTimeout(osdTimerRef.current);
+    osdKeyRef.current += 1;
+    setOsd({ text, key: osdKeyRef.current });
+    osdTimerRef.current = window.setTimeout(() => setOsd(null), OSD_DURATION_MS);
+  }
+
+  function rememberRecent(path: string) {
+    setRecents((current) => {
+      const next = [{ path, at: Date.now() }, ...current.filter((item) => item.path !== path)].slice(0, MAX_RECENTS);
+      writeJson(RECENTS_KEY, next);
+      return next;
+    });
+  }
+
+  function clearRecents() {
+    setRecents([]);
+    writeJson(RECENTS_KEY, []);
+  }
+
+  function saveResume(path: string, seconds: number | null) {
+    const map = readJson<Record<string, number>>(RESUME_KEY, {});
+    if (seconds === null) delete map[path];
+    else map[path] = Math.floor(seconds);
+    const keys = Object.keys(map);
+    if (keys.length > 200) delete map[keys[0]];
+    writeJson(RESUME_KEY, map);
+  }
+
+  function pickNextIndex(auto: boolean): number {
+    const items = queueRef.current;
+    const current = queueIndexRef.current;
+    if (items.length === 0) return -1;
+    if (shuffleRef.current && items.length > 1) {
+      let candidate = current;
+      while (candidate === current) candidate = Math.floor(Math.random() * items.length);
+      return candidate;
+    }
+    const next = current + 1;
+    if (next < items.length) return next;
+    return !auto || repeatRef.current === "all" ? 0 : -1;
+  }
+
+  async function playNext() {
+    const next = pickNextIndex(false);
+    if (next < 0 || queueRef.current.length < 2) {
+      flashOsd("End of queue");
+      return;
+    }
+    await openMediaPath(queueRef.current[next], { items: queueRef.current, index: next });
+  }
+
+  async function playPrevious() {
+    const items = queueRef.current;
+    if (positionRef.current > 3 || items.length < 2) {
+      await seekTo(0);
+      flashOsd("Restart");
+      return;
+    }
+    const prev = queueIndexRef.current > 0 ? queueIndexRef.current - 1 : items.length - 1;
+    await openMediaPath(items[prev], { items, index: prev });
+  }
+
+  function handleMediaEnded() {
+    const current = fileRef.current;
+    if (current) saveResume(current, null);
+    if (repeatRef.current === "one") {
+      void replayCurrentMedia();
+      return;
+    }
+    const next = pickNextIndex(true);
+    if (next >= 0 && queueRef.current.length > 1) {
+      void openMediaPath(queueRef.current[next], { items: queueRef.current, index: next });
+    }
+  }
+  onEndedRef.current = handleMediaEnded;
+
+  function removeFromQueue(index: number) {
+    const items = queueRef.current;
+    if (index < 0 || index >= items.length || index === queueIndexRef.current) return;
+    setQueue(items.filter((_, i) => i !== index));
+    if (index < queueIndexRef.current) setQueueIndex(queueIndexRef.current - 1);
+  }
+
+  function clearUpcoming() {
+    const current = queueIndexRef.current;
+    setQueue(current >= 0 ? [queueRef.current[current]] : []);
+    setQueueIndex(current >= 0 ? 0 : -1);
+  }
+
+  async function addToQueue() {
+    try {
+      const selected = await open({ multiple: true, filters: [{ name: "Media", extensions: MEDIA_EXTENSIONS }] });
+      if (!Array.isArray(selected) || selected.length === 0) return;
+      if (!fileRef.current || fileRef.current.startsWith("https://")) {
+        await openMediaPath(selected[0], { items: selected, index: 0 });
+      } else {
+        setQueue((current) => [...current, ...selected.filter((path) => !current.includes(path))]);
+        flashOsd(`Added ${selected.length} to queue`);
+      }
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  function cycleRepeat() {
+    const next: RepeatMode = repeatRef.current === "off" ? "all" : repeatRef.current === "all" ? "one" : "off";
+    setRepeat(next);
+    flashOsd(`Repeat: ${next === "off" ? "off" : next === "all" ? "queue" : "this track"}`);
+  }
+
+  function toggleShuffle() {
+    const next = !shuffleRef.current;
+    setShuffle(next);
+    flashOsd(next ? "Shuffle on" : "Shuffle off");
+  }
+
+  function stepSpeed(direction: 1 | -1) {
+    const current = speedRef.current;
+    const idx = SPEED_OPTIONS.findIndex((option) => option >= current - 0.01);
+    const base = idx < 0 ? SPEED_OPTIONS.length - 1 : idx;
+    const target = SPEED_OPTIONS[Math.max(0, Math.min(SPEED_OPTIONS.length - 1, base + direction))];
+    void changeSpeed(target);
+    flashOsd(`Speed ${formatSpeed(target)}`);
+  }
 
   useEffect(() => {
     if (!appWindow) return;
@@ -177,29 +644,115 @@ export default function App() {
         if (active) setAboutStatus(`Could not read the app version: ${String(reason)}`);
       });
 
+    void invoke<string | null>("take_initial_file")
+      .then((initialPath) => {
+        if (active && initialPath) {
+          void openMediaPath(initialPath);
+        }
+      })
+      .catch((reason: unknown) => {
+        if (active) setError(String(reason));
+      });
+
+    let unlistenDrop: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (!active) return;
+        const payload = event.payload;
+        if (payload.type === "enter") {
+          setDraggingFiles(true);
+        } else if (payload.type === "leave") {
+          setDraggingFiles(false);
+        } else if (payload.type === "drop") {
+          setDraggingFiles(false);
+          const candidates = payload.paths.filter(isSupportedMediaPath);
+          if (candidates.length > 0) {
+            void openMediaPath(candidates[0], { items: candidates, index: 0 });
+          } else if (payload.paths.length > 0) {
+            setError("Unsupported file type. Drop a supported video or audio file.");
+          }
+        }
+      })
+      .then((unlisten) => {
+        if (active) unlistenDrop = unlisten;
+        else unlisten();
+      })
+      .catch((reason: unknown) => {
+        if (active) setError(String(reason));
+      });
+
     return () => {
       active = false;
+      unlistenDrop?.();
+      window.clearTimeout(stageClickTimerRef.current);
+      window.clearTimeout(hudTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (settingsOpen) {
+      if (!lastFocusBeforeModalRef.current && document.activeElement instanceof HTMLElement) {
+        lastFocusBeforeModalRef.current = document.activeElement;
+      }
+      settingsDialogRef.current?.querySelector<HTMLElement>("button, input")?.focus();
+    } else if (streamDialogOpen) {
+      if (!lastFocusBeforeModalRef.current && document.activeElement instanceof HTMLElement) {
+        lastFocusBeforeModalRef.current = document.activeElement;
+      }
+    } else if (lastFocusBeforeModalRef.current) {
+      lastFocusBeforeModalRef.current.focus();
+      lastFocusBeforeModalRef.current = null;
+    }
+  }, [settingsOpen, streamDialogOpen]);
+
+  useEffect(() => {
+    if (!activePopover) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (dockRef.current && event.target instanceof Node && !dockRef.current.contains(event.target)) {
+        setActivePopover(null);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [activePopover]);
+
+  useEffect(() => {
+    if (!file || paused || ended || dockHovered || activePopover || scrubbing) {
+      window.clearTimeout(hudTimerRef.current);
+      setHudVisible(true);
+      return;
+    }
+    hudTimerRef.current = window.setTimeout(() => {
+      setHudVisible(false);
+    }, HUD_HIDE_DELAY_MS);
+    return () => window.clearTimeout(hudTimerRef.current);
+  }, [file, paused, ended, dockHovered, activePopover, scrubbing]);
 
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = theme;
     root.style.setProperty("--adaptive-accent", adaptiveAccent);
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    root.style.setProperty("--adaptive-contrast", accentContrastColor(adaptiveAccent));
+    writeStoredTheme(theme);
   }, [theme, adaptiveAccent]);
 
   useEffect(() => {
     if (!file || theme !== "adaptive") return;
+    if (accentPreloadedForRef.current === file) {
+      accentPreloadedForRef.current = null;
+      return;
+    }
 
     let cancelled = false;
     let timeout = 0;
     let lastError = "";
+    const isRemoteStream = file.startsWith("https://");
+    const maxAttempts = isRemoteStream ? 1 : 4;
     setAdaptiveAccent("#72d6c6");
     setAdaptiveStatus("Sampling current artwork…");
 
     const sampleArtwork = async () => {
-      for (let attempt = 0; attempt < 4; attempt += 1) {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         try {
           const accent = await invoke<string | null>("get_adaptive_accent", { source: file });
           if (cancelled) return;
@@ -214,7 +767,7 @@ export default function App() {
           lastError = String(reason);
         }
 
-        if (attempt < 3) {
+        if (attempt < maxAttempts - 1) {
           await new Promise<void>((resolve) => {
             timeout = window.setTimeout(resolve, 650);
           });
@@ -237,69 +790,290 @@ export default function App() {
   useEffect(() => {
     if (!file) return;
 
-    const refresh = () => {
-      void invoke<PlaybackState | null>("get_playback_state")
-        .then((state) => {
-          if (!state) return;
-          setDuration(state.duration ?? 0);
-          setPaused(state.paused);
-          setVolume(state.volume);
-          setMuted(state.muted);
-          if (!scrubbing) setPosition(state.position);
-        })
-        .catch((reason: unknown) => setError(String(reason)));
+    let active = true;
+    let timer = 0;
+
+    const refresh = async () => {
+      const revisionAtStart = controlRevisionRef.current;
+      try {
+        const state = await invoke<PlaybackState | null>("get_playback_state");
+        if (!active) return;
+        if (state) {
+          if (state.error) {
+            setError(state.error);
+          }
+          if (revisionAtStart === controlRevisionRef.current) {
+            const justEnded = state.ended && !endedRef.current && !state.error;
+            if (state.duration && pendingResumeRef.current !== null) {
+              const resumeAt = pendingResumeRef.current;
+              pendingResumeRef.current = null;
+              if (resumeAt < state.duration - 5) {
+                void invoke("seek", { seconds: resumeAt }).catch(() => {});
+                flashOsd(`Resumed at ${formatTime(resumeAt)}`);
+              }
+            } else if (
+              !state.ended &&
+              !file.startsWith("https://") &&
+              state.duration &&
+              state.duration > 60 &&
+              state.position > 10 &&
+              Date.now() - lastResumeSaveRef.current > 4000
+            ) {
+              lastResumeSaveRef.current = Date.now();
+              saveResume(file, state.position);
+            }
+            if (justEnded) window.setTimeout(() => onEndedRef.current(), 0);
+            setDuration(state.duration ?? 0);
+            setPaused(state.paused);
+            setEnded(state.ended);
+            endedRef.current = state.ended;
+            setHasVisual(state.has_visual);
+            setSpeed(state.speed);
+            setTracks(state.tracks);
+            if (state.error) {
+              setEndedError(true);
+            } else if (!state.ended) {
+              setEndedError(false);
+            }
+            setVolume(state.volume);
+            volumeRef.current = state.volume;
+            setMuted(state.muted);
+            mutedRef.current = state.muted;
+            if (!scrubbingRef.current) {
+              const nextPosition = state.ended && state.duration == null ? 0 : state.position;
+              setPosition(nextPosition);
+              positionRef.current = nextPosition;
+            }
+          }
+        }
+      } catch (reason: unknown) {
+        if (active) setError(String(reason));
+      } finally {
+        if (active) {
+          timer = window.setTimeout(() => void refresh(), 500);
+        }
+      }
     };
 
-    refresh();
-    const timer = window.setInterval(refresh, 500);
-    return () => window.clearInterval(timer);
-  }, [file, scrubbing]);
+    void refresh();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [file]);
+
+  useEffect(() => {
+    if (!scrubbing) return;
+
+    const finishScrubbing = () => {
+      if (!scrubbingRef.current) return;
+      scrubbingRef.current = false;
+      setScrubbing(false);
+      void seekTo(pendingSeekRef.current);
+    };
+
+    window.addEventListener("pointerup", finishScrubbing);
+    window.addEventListener("pointercancel", finishScrubbing);
+    return () => {
+      window.removeEventListener("pointerup", finishScrubbing);
+      window.removeEventListener("pointercancel", finishScrubbing);
+    };
+  }, [scrubbing]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (settingsOpen) return;
-      if (event.target instanceof HTMLInputElement) return;
+      if (event.key === "Tab") {
+        if (streamDialogOpen) {
+          trapFocusInContainer(event, streamDialogRef.current);
+          return;
+        }
+        if (settingsOpen) {
+          trapFocusInContainer(event, settingsDialogRef.current);
+          return;
+        }
+      }
+      if (event.key === "Escape") {
+        if (streamDialogOpen && !streamingRef.current) {
+          event.preventDefault();
+          setStreamDialogOpen(false);
+        } else if (settingsOpen) {
+          event.preventDefault();
+          setSettingsOpen(false);
+        } else if (queueOpenRef.current) {
+          event.preventDefault();
+          setQueueOpen(false);
+        } else if (activePopoverRef.current) {
+          event.preventDefault();
+          setActivePopover(null);
+        }
+        return;
+      }
+      if (settingsOpen || streamDialogOpen) return;
+      revealHud();
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        (target instanceof HTMLElement && target.isContentEditable)
+      ) {
+        return;
+      }
+
       if (event.code === "Space") {
+        if (
+          target instanceof HTMLButtonElement ||
+          (target instanceof HTMLElement && target.getAttribute("role") === "button")
+        ) {
+          return;
+        }
+        if (!file || event.repeat) return;
         event.preventDefault();
-        void invoke("toggle_playback").catch((reason: unknown) => setError(String(reason)));
+        void togglePlayOrReplay();
       } else if (event.code === "ArrowLeft" || event.code === "ArrowRight") {
+        if (!file || endedRef.current) return;
         event.preventDefault();
-        void seekTo(position + (event.code === "ArrowLeft" ? -10 : 10));
+        const delta = event.code === "ArrowLeft" ? -10 : 10;
+        void seekTo(positionRef.current + delta);
+        flashOsd(`${delta > 0 ? "+" : "−"}10s`);
       } else if (event.code === "ArrowUp" || event.code === "ArrowDown") {
         event.preventDefault();
-        void changeVolume(volume + (event.code === "ArrowUp" ? 5 : -5));
+        const next = Math.max(0, Math.min(100, volumeRef.current + (event.code === "ArrowUp" ? 5 : -5)));
+        void changeVolume(next);
+        flashOsd(`Volume ${Math.round(next)}%`);
+      } else if (event.repeat) {
+        return;
       } else if (event.key.toLowerCase() === "m") {
+        flashOsd(mutedRef.current ? "Unmuted" : "Muted");
         void toggleMute();
       } else if (event.key.toLowerCase() === "f") {
         void toggleFullscreen();
+      } else if (event.key.toLowerCase() === "n") {
+        if (fileRef.current) void playNext();
+      } else if (event.key.toLowerCase() === "p") {
+        if (fileRef.current) void playPrevious();
+      } else if (event.key === "]") {
+        if (fileRef.current) stepSpeed(1);
+      } else if (event.key === "[") {
+        if (fileRef.current) stepSpeed(-1);
+      } else if (event.key.toLowerCase() === "q") {
+        setQueueOpen((open) => !open);
+      } else if (event.key.toLowerCase() === "s") {
+        toggleShuffle();
+      } else if (event.key.toLowerCase() === "r") {
+        cycleRepeat();
+      } else if (event.key.toLowerCase() === "c") {
+        void captureScreenshot();
+      } else if (event.key.toLowerCase() === "z" || event.key.toLowerCase() === "x") {
+        if (!fileRef.current) return;
+        const next = subDelayRef.current + (event.key.toLowerCase() === "z" ? -0.1 : 0.1);
+        void changeSubDelay(next);
+        flashOsd(`Subtitle delay ${Math.round(next * 10) / 10}s`);
+      } else if (event.key === "?") {
+        setSettingsSection("shortcuts");
+        setSettingsOpen(true);
+      } else if (/^[0-9]$/.test(event.key)) {
+        if (!fileRef.current || endedRef.current || durationRef.current <= 0) return;
+        void seekTo((durationRef.current * Number(event.key)) / 10);
+        flashOsd(`${Number(event.key) * 10}%`);
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [position, duration, volume, settingsOpen]);
+  }, [file, settingsOpen, streamDialogOpen]);
+
+  function revealHud() {
+    setHudVisible(true);
+    window.clearTimeout(hudTimerRef.current);
+    if (
+      fileRef.current &&
+      !pausedRef.current &&
+      !endedRef.current &&
+      !dockHoveredRef.current &&
+      !activePopoverRef.current &&
+      !scrubbingRef.current
+    ) {
+      hudTimerRef.current = window.setTimeout(() => {
+        setHudVisible(false);
+      }, HUD_HIDE_DELAY_MS);
+    }
+  }
+
+  function beginMediaLoad() {
+    activeLoadsRef.current += 1;
+    setMediaLoading(true);
+  }
+
+  function endMediaLoad() {
+    activeLoadsRef.current = Math.max(0, activeLoadsRef.current - 1);
+    setMediaLoading(activeLoadsRef.current > 0);
+  }
+
+  async function openMediaPath(selected: string, queueInfo?: { items: string[]; index: number }) {
+    setError(null);
+    const requestId = loadRequestRef.current + 1;
+    loadRequestRef.current = requestId;
+    beginMediaLoad();
+    try {
+      const opened = await invoke<boolean>("open_media", { path: selected });
+      if (!opened || loadRequestRef.current !== requestId) return;
+      controlRevisionRef.current += 1;
+      if (queueInfo) {
+        setQueue(queueInfo.items);
+        setQueueIndex(queueInfo.index);
+      } else {
+        const existing = queueRef.current.indexOf(selected);
+        if (existing >= 0) {
+          setQueueIndex(existing);
+        } else {
+          setQueue([selected]);
+          setQueueIndex(0);
+        }
+      }
+      rememberRecent(selected);
+      if (subDelayRef.current !== 0) void changeSubDelay(0);
+      pendingResumeRef.current = readJson<Record<string, number>>(RESUME_KEY, {})[selected] ?? null;
+      lastResumeSaveRef.current = Date.now();
+      accentPreloadedForRef.current = null;
+      setFile(selected);
+      setMediaTitle(null);
+      setHasVisual(!AUDIO_EXTENSIONS_RE.test(selected));
+      setTracks([]);
+      setActivePopover(null);
+      setPosition(0);
+      positionRef.current = 0;
+      setDuration(0);
+      durationRef.current = 0;
+      setPaused(false);
+      setEnded(false);
+      endedRef.current = false;
+      setEndedError(false);
+      setArtworkCaptureVersion((version) => version + 1);
+    } catch (reason) {
+      if (loadRequestRef.current === requestId) {
+        setError(String(reason));
+      }
+    } finally {
+      endMediaLoad();
+    }
+  }
 
   async function openFile() {
     setError(null);
     try {
       const selected = await open({
-        multiple: false,
+        multiple: true,
         filters: [{
           name: "Media",
-          extensions: ["mp4", "mkv", "avi", "mov", "webm", "mp3", "flac", "wav", "m4a", "aac", "ogg"],
+          extensions: MEDIA_EXTENSIONS,
         }],
       });
-      if (typeof selected !== "string") return;
-      setMediaLoading(true);
-      await invoke("open_media", { path: selected });
-      setFile(selected);
-      setPosition(0);
-      setDuration(0);
-      setArtworkCaptureVersion((version) => version + 1);
+      if (!Array.isArray(selected) || selected.length === 0) return;
+      await openMediaPath(selected[0], { items: selected, index: 0 });
     } catch (reason) {
       setError(String(reason));
-    } finally {
-      setMediaLoading(false);
     }
   }
 
@@ -311,48 +1085,195 @@ export default function App() {
 
   async function openYoutubeStream(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (streamingRef.current) return;
     setStreamError(null);
 
-    let url: URL;
-    try {
-      url = new URL(streamUrl.trim());
-    } catch {
+    const url = parseYoutubeUrl(streamUrl);
+    if (!url) {
       setStreamError("Enter a valid HTTPS YouTube video URL.");
       return;
     }
 
-    const host = url.hostname.toLowerCase();
-    if (
-      url.protocol !== "https:" ||
-      (host !== "youtu.be" && host !== "youtube.com" && !host.endsWith(".youtube.com"))
-    ) {
-      setStreamError("Enter a valid HTTPS YouTube video URL.");
-      return;
-    }
-
+    const requestId = loadRequestRef.current + 1;
+    loadRequestRef.current = requestId;
+    streamingRef.current = true;
     setStreaming(true);
-    setMediaLoading(true);
+    beginMediaLoad();
     try {
-      await invoke("open_youtube", { url: url.href });
+      const fetchAccent = themeRef.current === "adaptive";
+      const result = await invoke<YoutubeOpenResult>("open_youtube", {
+        url: url.href,
+        fetchAccent,
+        bypassCache: false,
+      });
+      if (!result.opened || loadRequestRef.current !== requestId) return;
+      controlRevisionRef.current += 1;
+      pendingResumeRef.current = null;
+      if (subDelayRef.current !== 0) void changeSubDelay(0);
+      setQueue([]);
+      setQueueIndex(-1);
+      if (fetchAccent) {
+        accentPreloadedForRef.current = url.href;
+        if (result.accent) {
+          setAdaptiveAccent(result.accent);
+          setAdaptiveStatus("Accent sampled from the current artwork.");
+        } else {
+          setAdaptiveAccent("#72d6c6");
+          setAdaptiveStatus("No colorful cover art found; using the default accent.");
+        }
+      } else {
+        accentPreloadedForRef.current = null;
+      }
       setFile(url.href);
+      setMediaTitle(result.title);
+      setHasVisual(true);
+      setTracks([]);
+      setActivePopover(null);
       setPosition(0);
+      positionRef.current = 0;
       setDuration(0);
+      durationRef.current = 0;
+      setPaused(false);
+      setEnded(false);
+      endedRef.current = false;
+      setEndedError(false);
       setArtworkCaptureVersion((version) => version + 1);
       setStreamDialogOpen(false);
       setStreamUrl("");
     } catch (reason) {
-      setStreamError(String(reason));
+      if (loadRequestRef.current === requestId) {
+        setStreamError(String(reason));
+      }
     } finally {
+      streamingRef.current = false;
       setStreaming(false);
-      setMediaLoading(false);
+      endMediaLoad();
+    }
+  }
+
+  async function replayCurrentMedia() {
+    if (!file) return;
+    setError(null);
+    const target = file;
+    const isRemote = target.startsWith("https://");
+    const fetchAccent = isRemote && themeRef.current === "adaptive";
+    const requestId = loadRequestRef.current + 1;
+    loadRequestRef.current = requestId;
+    beginMediaLoad();
+    try {
+      let opened = false;
+      if (isRemote) {
+        const result = await invoke<YoutubeOpenResult>("open_youtube", {
+          url: target,
+          fetchAccent,
+          bypassCache: endedError,
+        });
+        opened = result.opened;
+        if (opened && loadRequestRef.current === requestId) {
+          if (result.title) setMediaTitle(result.title);
+          if (fetchAccent) {
+            accentPreloadedForRef.current = target;
+            if (result.accent) {
+              setAdaptiveAccent(result.accent);
+              setAdaptiveStatus("Accent sampled from the current artwork.");
+            } else {
+              setAdaptiveAccent("#72d6c6");
+              setAdaptiveStatus("No colorful cover art found; using the default accent.");
+            }
+          }
+        }
+      } else {
+        opened = await invoke<boolean>("open_media", { path: target });
+      }
+      if (!opened || loadRequestRef.current !== requestId) return;
+      controlRevisionRef.current += 1;
+      setHasVisual(isRemote || !AUDIO_EXTENSIONS_RE.test(target));
+      setTracks([]);
+      setActivePopover(null);
+      setPosition(0);
+      positionRef.current = 0;
+      setDuration(0);
+      durationRef.current = 0;
+      setPaused(false);
+      setEnded(false);
+      endedRef.current = false;
+      setEndedError(false);
+      setArtworkCaptureVersion((version) => version + 1);
+    } catch (reason) {
+      if (loadRequestRef.current === requestId) {
+        setError(String(reason));
+        setEnded(true);
+        endedRef.current = true;
+        setEndedError(true);
+      }
+    } finally {
+      endMediaLoad();
+    }
+  }
+
+  async function changeSpeed(nextSpeed: number) {
+    controlRevisionRef.current += 1;
+    setSpeed(nextSpeed);
+    setActivePopover(null);
+    try {
+      await invoke("set_speed", { speed: nextSpeed });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function selectAudioTrack(trackId: number) {
+    controlRevisionRef.current += 1;
+    setTracks((current) =>
+      current.map((track) =>
+        track.track_type === "audio" ? { ...track, selected: track.id === trackId } : track,
+      ),
+    );
+    setActivePopover(null);
+    try {
+      await invoke("set_audio_track", { trackId });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function selectSubtitleTrack(trackId: number | null) {
+    controlRevisionRef.current += 1;
+    setTracks((current) =>
+      current.map((track) =>
+        track.track_type === "sub"
+          ? { ...track, selected: trackId !== null && track.id === trackId }
+          : track,
+      ),
+    );
+    setActivePopover(null);
+    try {
+      await invoke("set_subtitle_track", { trackId });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function togglePlayOrReplay() {
+    if (endedRef.current) {
+      await replayCurrentMedia();
+      return;
+    }
+    try {
+      await invoke("toggle_playback");
+    } catch (reason) {
+      setError(String(reason));
     }
   }
 
   async function seekTo(seconds: number) {
-    const bounded = Math.max(0, Math.min(seconds, duration || seconds));
+    const maxDuration = durationRef.current;
+    const bounded = Math.max(0, Math.min(seconds, maxDuration || seconds));
+    controlRevisionRef.current += 1;
+    positionRef.current = bounded;
+    setPosition(bounded);
     try {
       await invoke("seek", { seconds: bounded });
-      setPosition(bounded);
     } catch (reason) {
       setError(String(reason));
     }
@@ -360,19 +1281,35 @@ export default function App() {
 
   async function changeVolume(nextVolume: number) {
     const bounded = Math.max(0, Math.min(100, nextVolume));
+    const shouldUnmute = bounded > 0 && mutedRef.current;
+    controlRevisionRef.current += 1;
+    volumeRef.current = bounded;
     setVolume(bounded);
+    if (shouldUnmute) {
+      mutedRef.current = false;
+      setMuted(false);
+    }
     try {
       await invoke("set_volume", { volume: bounded });
+      if (shouldUnmute) {
+        await invoke("set_muted", { muted: false });
+      }
     } catch (reason) {
       setError(String(reason));
     }
   }
 
   async function toggleMute() {
+    const nextMuted = !mutedRef.current;
+    controlRevisionRef.current += 1;
+    mutedRef.current = nextMuted;
+    setMuted(nextMuted);
     try {
       await invoke("toggle_mute");
-      setMuted((current) => !current);
     } catch (reason) {
+      controlRevisionRef.current += 1;
+      mutedRef.current = !nextMuted;
+      setMuted(!nextMuted);
       setError(String(reason));
     }
   }
@@ -401,12 +1338,17 @@ export default function App() {
   }
 
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
-  const audioPlaying = Boolean(file && !paused && /\.(mp3|flac|wav|m4a|aac|ogg)$/i.test(file));
+  const showAudioBackdrop = Boolean(file && !ended && !hasVisual && !mediaLoading);
+  const audioPlaying = Boolean(showAudioBackdrop && !paused);
+  const audioTracks = tracks.filter((track) => track.track_type === "audio");
+  const subtitleTracks = tracks.filter((track) => track.track_type === "sub");
+  const hasSelectableTracks = audioTracks.length > 0 || subtitleTracks.length > 0;
+  const showDock = !file || paused || ended || hudVisible || dockHovered || Boolean(activePopover) || scrubbing;
   const visibleSettingsSections = SETTINGS_SECTIONS.filter((section) =>
     section.label.toLowerCase().includes(settingsSearch.trim().toLowerCase()),
   );
   const title = file?.startsWith("https://")
-    ? "YouTube stream"
+    ? mediaTitle || "YouTube stream"
     : file?.split(/[\\/]/).pop() ?? "Choose a video or audio file";
 
   return (
@@ -451,24 +1393,64 @@ export default function App() {
             <Icon name="settings" size={15} />
           </button>
           <span className="window-divider" />
-          <button className="window-button" onClick={() => { if (appWindow) void appWindow.minimize(); }} title="Minimize">
+          <button
+            className="window-button"
+            onClick={() => { if (appWindow) void appWindow.minimize().catch((reason: unknown) => setError(String(reason))); }}
+            title="Minimize"
+          >
             <Icon name="minimize" size={13} />
           </button>
           <button
             className="window-button"
-            onClick={() => { if (appWindow) void appWindow.toggleMaximize(); }}
+            onClick={() => { if (appWindow) void appWindow.toggleMaximize().catch((reason: unknown) => setError(String(reason))); }}
             title={isMaximized ? "Restore Down" : "Maximize"}
             aria-label={isMaximized ? "Restore Down" : "Maximize"}
           >
             <Icon name={isMaximized ? "restore" : "maximize"} size={12} />
           </button>
-          <button className="window-button close-button" onClick={() => { if (appWindow) void appWindow.close(); }} title="Close">
+          <button
+            className="window-button close-button"
+            onClick={() => { if (appWindow) void appWindow.close().catch((reason: unknown) => setError(String(reason))); }}
+            title="Close"
+          >
             <Icon name="close" size={13} />
           </button>
         </div>
       </header>
 
-      <section className="player-stage">
+      <section
+        className={`player-stage ${showDock ? "hud-active" : "hud-hidden"}`}
+        onPointerMove={revealHud}
+        onPointerDown={revealHud}
+        onWheel={(event) => {
+          if (settingsOpen || streamDialogOpen) return;
+          if (event.target instanceof Element && event.target.closest(".dock-popover")) return;
+          if (Math.abs(event.deltaY) < 1) return;
+          revealHud();
+          const next = Math.max(0, Math.min(100, volumeRef.current + (event.deltaY < 0 ? 5 : -5)));
+          void changeVolume(next);
+          flashOsd(`Volume ${Math.round(next)}%`);
+        }}
+      >
+        {showAudioBackdrop && <div className="audio-backdrop" aria-hidden="true" />}
+        {file && !ended && !mediaLoading && (
+          <div
+            className="stage-hit-area"
+            onClick={() => {
+              if (settingsOpen || streamDialogOpen || activePopoverRef.current) return;
+              window.clearTimeout(stageClickTimerRef.current);
+              stageClickTimerRef.current = window.setTimeout(() => {
+                void togglePlayOrReplay();
+              }, 220);
+            }}
+            onDoubleClick={() => {
+              if (settingsOpen || streamDialogOpen) return;
+              window.clearTimeout(stageClickTimerRef.current);
+              void toggleFullscreen();
+            }}
+            aria-hidden="true"
+          />
+        )}
         {audioPlaying && (
           <div className="audio-visualizer" aria-hidden="true">
             <div className="audio-visualizer-grid">
@@ -484,14 +1466,66 @@ export default function App() {
         )}
         {!file && !mediaLoading && (
           <div className="welcome">
+            <div className="welcome-orbs" aria-hidden="true"><span /><span /><span /></div>
             <div className="welcome-mark" aria-hidden="true">TM</div>
             <p className="eyebrow">YOUR MEDIA, YOUR WAY</p>
             <h1>Ready when you are.</h1>
-            <p className="welcome-subtitle">Open a video or audio file to start watching.</p>
-            <button className="open-button" onClick={openFile}>
-              <Icon name="plus" size={16} />
-              Open media
-            </button>
+            <p className="welcome-subtitle">Open files, drop a whole folder's worth of media, or paste a YouTube link.</p>
+            <div className="welcome-actions">
+              <button className="open-button" onClick={openFile}>
+                <Icon name="plus" size={16} />
+                Open media
+              </button>
+              <button className="welcome-secondary-button" onClick={showStreamDialog}>
+                <Icon name="video" size={15} />
+                YouTube link
+              </button>
+            </div>
+            {recents.length > 0 && (
+              <div className="recents">
+                <div className="recents-heading">
+                  <span><Icon name="clock" size={12} /> Recently played</span>
+                  <button onClick={clearRecents}>Clear</button>
+                </div>
+                <div className="recents-grid">
+                  {recents.slice(0, 6).map((item) => (
+                    <button
+                      key={item.path}
+                      className="recent-card"
+                      onClick={() => void openMediaPath(item.path)}
+                      title={item.path}
+                    >
+                      <span className="recent-icon">
+                        <Icon name={isAudioPath(item.path) ? "music" : "video"} size={15} />
+                      </span>
+                      <span className="recent-text">
+                        <strong>{fileStem(item.path)}</strong>
+                        <small>{fileName(item.path).split(".").pop()?.toUpperCase()}</small>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <p className="welcome-hint">Press <kbd>?</kbd> for keyboard shortcuts</p>
+          </div>
+        )}
+        {file && ended && !mediaLoading && (
+          <div className="welcome media-ended">
+            <div className="welcome-mark" aria-hidden="true">TM</div>
+            <p className="eyebrow">{endedError ? "PLAYBACK ERROR" : "PLAYBACK FINISHED"}</p>
+            <h1>{endedError ? "Couldn't play this media." : "Finished playing."}</h1>
+            <p className="welcome-subtitle welcome-media-title">{title}</p>
+            <div className="welcome-actions">
+              <button className="open-button" onClick={() => void replayCurrentMedia()}>
+                <Icon name="play" size={15} />
+                Replay
+              </button>
+              <button className="welcome-secondary-button" onClick={openFile}>
+                <Icon name="plus" size={15} />
+                Open media
+              </button>
+            </div>
           </div>
         )}
         {mediaLoading && (
@@ -501,6 +1535,82 @@ export default function App() {
           </div>
         )}
         {error && <div className="error-toast" role="alert">{error}</div>}
+        {osd && file && (
+          <div key={osd.key} className="osd" role="status" aria-live="polite">{osd.text}</div>
+        )}
+        {file && !ended && (
+          <div className={`now-playing ${showDock ? "visible" : ""}`} aria-hidden="true">
+            <Icon name={hasVisual ? "video" : "music"} size={13} />
+            <span>{title}</span>
+            {queue.length > 1 && <small>{queueIndex + 1} / {queue.length}</small>}
+          </div>
+        )}
+        {queueOpen && (
+          <aside className="queue-panel" aria-label="Play queue">
+            <div className="queue-header">
+              <strong>Up next</strong>
+              <span className="queue-count">{queue.length}</span>
+              <div className="queue-header-actions">
+                <button
+                  className={`icon-button ${shuffle ? "selected" : ""}`}
+                  onClick={toggleShuffle}
+                  title="Shuffle (S)"
+                  aria-pressed={shuffle}
+                >
+                  <Icon name="shuffle" size={14} />
+                </button>
+                <button
+                  className={`icon-button ${repeat !== "off" ? "selected" : ""}`}
+                  onClick={cycleRepeat}
+                  title={`Repeat: ${repeat} (R)`}
+                >
+                  <Icon name={repeat === "one" ? "repeat-one" : "repeat"} size={14} />
+                </button>
+                <button className="icon-button" onClick={() => void addToQueue()} title="Add files">
+                  <Icon name="plus" size={14} />
+                </button>
+                <button className="icon-button" onClick={clearUpcoming} title="Clear upcoming" disabled={queue.length < 2}>
+                  <Icon name="trash" size={14} />
+                </button>
+                <button className="icon-button" onClick={() => setQueueOpen(false)} title="Close (Q)">
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
+            </div>
+            <ol className="queue-list">
+              {queue.length === 0 && <li className="queue-empty">Nothing queued. Open or drop several files to build a playlist.</li>}
+              {queue.map((item, index) => (
+                <li key={`${item}-${index}`} className={index === queueIndex ? "current" : ""}>
+                  <button
+                    className="queue-item"
+                    onClick={() => void openMediaPath(item, { items: queue, index })}
+                    title={item}
+                  >
+                    <span className="queue-index">
+                      {index === queueIndex && !paused ? (
+                        <span className="eq" aria-hidden="true"><i /><i /><i /></span>
+                      ) : (
+                        index + 1
+                      )}
+                    </span>
+                    <span className="queue-name">{fileStem(item)}</span>
+                  </button>
+                  {index !== queueIndex && (
+                    <button className="queue-remove" onClick={() => removeFromQueue(index)} aria-label="Remove from queue">
+                      <Icon name="close" size={12} />
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </aside>
+        )}
+        {draggingFiles && (
+          <div className="drop-overlay" role="status">
+            <strong>Drop media to play</strong>
+            <span>Video and audio files are supported.</span>
+          </div>
+        )}
         {streamDialogOpen && (
           <div
             className="stream-dialog-overlay"
@@ -509,6 +1619,7 @@ export default function App() {
             }}
           >
             <form
+              ref={streamDialogRef}
               className="stream-dialog"
               role="dialog"
               aria-modal="true"
@@ -533,6 +1644,7 @@ export default function App() {
                 autoComplete="url"
                 autoFocus
                 required
+                disabled={streaming}
                 placeholder="https://www.youtube.com/watch?v=..."
                 value={streamUrl}
                 onChange={(event) => setStreamUrl(event.currentTarget.value)}
@@ -557,7 +1669,7 @@ export default function App() {
         )}
 
         {settingsOpen && (
-          <section className="settings-screen" role="dialog" aria-label="Settings">
+          <section ref={settingsDialogRef} className="settings-screen" role="dialog" aria-modal="true" aria-label="Settings">
             <header className="settings-titlebar">
               <strong>Settings</strong>
               <button
@@ -576,7 +1688,16 @@ export default function App() {
                     type="search"
                     placeholder="Search settings"
                     value={settingsSearch}
-                    onChange={(event) => setSettingsSearch(event.currentTarget.value)}
+                    onChange={(event) => {
+                      const query = event.currentTarget.value;
+                      setSettingsSearch(query);
+                      const matches = SETTINGS_SECTIONS.filter((section) =>
+                        section.label.toLowerCase().includes(query.trim().toLowerCase()),
+                      );
+                      if (matches.length > 0 && !matches.some((section) => section.id === settingsSection)) {
+                        setSettingsSection(matches[0].id);
+                      }
+                    }}
                     aria-label="Search settings"
                   />
                 </label>
@@ -623,6 +1744,44 @@ export default function App() {
                   </section>
                 )}
 
+                {settingsSection === "audio" && (
+                  <section aria-labelledby="audio-heading">
+                    <h2 id="audio-heading">Audio equalizer</h2>
+                    <p className="settings-description">Shape the sound with a 10-band equalizer. Changes apply instantly.</p>
+                    <div className="eq-presets" role="group" aria-label="Equalizer presets">
+                      {EQ_PRESETS.map((preset) => (
+                        <button
+                          key={preset.name}
+                          className={`eq-preset ${preset.gains.every((gain, i) => gain === eqGains[i]) ? "selected" : ""}`}
+                          onClick={() => setEqGains(preset.gains)}
+                        >
+                          {preset.name}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="eq-bands">
+                      {EQ_BANDS.map((label, index) => (
+                        <label key={label} className="eq-band">
+                          <span className="eq-gain">{eqGains[index] > 0 ? "+" : ""}{eqGains[index]}</span>
+                          <input
+                            type="range"
+                            min="-12"
+                            max="12"
+                            step="1"
+                            value={eqGains[index]}
+                            aria-label={`${label} Hz`}
+                            onChange={(event) => {
+                              const value = Number(event.currentTarget.value);
+                              setEqGains((current) => current.map((gain, i) => (i === index ? value : gain)));
+                            }}
+                          />
+                          <span className="eq-label">{label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
                 {settingsSection === "shortcuts" && (
                   <section aria-labelledby="shortcuts-heading">
                     <h2 id="shortcuts-heading">Keyboard shortcuts</h2>
@@ -632,6 +1791,14 @@ export default function App() {
                       <div className="settings-detail-row"><span>Seek 10 seconds</span><kbd>← / →</kbd></div>
                       <div className="settings-detail-row"><span>Volume</span><kbd>↑ / ↓</kbd></div>
                       <div className="settings-detail-row"><span>Mute / fullscreen</span><kbd>M / F</kbd></div>
+                      <div className="settings-detail-row"><span>Next / previous</span><kbd>N / P</kbd></div>
+                      <div className="settings-detail-row"><span>Speed down / up</span><kbd>[ / ]</kbd></div>
+                      <div className="settings-detail-row"><span>Jump to 0–90%</span><kbd>0 – 9</kbd></div>
+                      <div className="settings-detail-row"><span>Queue panel</span><kbd>Q</kbd></div>
+                      <div className="settings-detail-row"><span>Shuffle / repeat</span><kbd>S / R</kbd></div>
+                      <div className="settings-detail-row"><span>Screenshot</span><kbd>C</kbd></div>
+                      <div className="settings-detail-row"><span>Subtitle delay −/+ 0.1s</span><kbd>Z / X</kbd></div>
+                      <div className="settings-detail-row"><span>This list</span><kbd>?</kbd></div>
                     </div>
                   </section>
                 )}
@@ -680,22 +1847,103 @@ export default function App() {
           </section>
         )}
 
-        <section className={`control-dock ${file ? "media-active" : ""}`} aria-label="Playback controls">
+        <section
+          ref={dockRef}
+          className={`control-dock ${showDock ? "hud-visible" : ""}`}
+          aria-label="Playback controls"
+          onPointerEnter={() => setDockHovered(true)}
+          onPointerLeave={() => setDockHovered(false)}
+        >
+          {activePopover === "speed" && (
+            <div className="dock-popover speed-popover" role="menu" aria-label="Playback speed">
+              <div className="dock-popover-title">Playback speed</div>
+              {SPEED_OPTIONS.map((option) => (
+                <button
+                  key={option}
+                  className={`dock-popover-item ${Math.abs(speed - option) < 0.01 ? "selected" : ""}`}
+                  role="menuitemradio"
+                  aria-checked={Math.abs(speed - option) < 0.01}
+                  onClick={() => void changeSpeed(option)}
+                >
+                  <span>{formatSpeed(option)}</span>
+                  {option === 1 && <small>Normal</small>}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {activePopover === "tracks" && (
+            <div className="dock-popover tracks-popover" role="menu" aria-label="Audio and subtitle tracks">
+              {audioTracks.length > 0 && (
+                <>
+                  <div className="dock-popover-title">Audio</div>
+                  {audioTracks.map((track) => (
+                    <button
+                      key={`audio-${track.id}`}
+                      className={`dock-popover-item ${track.selected ? "selected" : ""}`}
+                      role="menuitemradio"
+                      aria-checked={track.selected}
+                      onClick={() => void selectAudioTrack(track.id)}
+                    >
+                      <span>{formatTrackLabel(track)}</span>
+                    </button>
+                  ))}
+                </>
+              )}
+              {subtitleTracks.length > 0 && (
+                <>
+                  <div className="dock-popover-title">Subtitles</div>
+                  <button
+                    className={`dock-popover-item ${!subtitleTracks.some((track) => track.selected) ? "selected" : ""}`}
+                    role="menuitemradio"
+                    aria-checked={!subtitleTracks.some((track) => track.selected)}
+                    onClick={() => void selectSubtitleTrack(null)}
+                  >
+                    <span>Off</span>
+                  </button>
+                  {subtitleTracks.map((track) => (
+                    <button
+                      key={`sub-${track.id}`}
+                      className={`dock-popover-item ${track.selected ? "selected" : ""}`}
+                      role="menuitemradio"
+                      aria-checked={track.selected}
+                      onClick={() => void selectSubtitleTrack(track.id)}
+                    >
+                      <span>{formatTrackLabel(track)}</span>
+                    </button>
+                  ))}
+                  <div className="sub-delay-row">
+                    <span>Delay</span>
+                    <button onClick={() => void changeSubDelay(subDelay - 0.1)} aria-label="Subtitles earlier">−</button>
+                    <output>{subDelay > 0 ? "+" : ""}{subDelay.toFixed(1)}s</output>
+                    <button onClick={() => void changeSubDelay(subDelay + 0.1)} aria-label="Subtitles later">+</button>
+                    <button className="sub-delay-reset" onClick={() => void changeSubDelay(0)} disabled={subDelay === 0}>Reset</button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
           <div className="transport-controls">
-            <button className="icon-button seek-button" disabled={!file} onClick={() => void seekTo(position - 10)} title="Back 10 seconds">
-              <Icon name="rewind" size={15} /><small>10</small>
+            <button className="icon-button" disabled={!file} onClick={() => void playPrevious()} title="Previous (P)" aria-label="Previous">
+              <Icon name="prev" size={15} />
+            </button>
+            <button className="icon-button seek-button" disabled={!file || ended} onClick={() => void seekTo(positionRef.current - 10)} title="Back 10 seconds">
+              <Icon name="rewind" size={19} /><small>10</small>
             </button>
             <button
               className="play-button"
               disabled={!file}
-              onClick={() => void invoke("toggle_playback").catch((reason: unknown) => setError(String(reason)))}
-              title={paused ? "Play" : "Pause"}
-              aria-label={paused ? "Play" : "Pause"}
+              onClick={() => void togglePlayOrReplay()}
+              title={ended ? "Replay" : paused ? "Play" : "Pause"}
+              aria-label={ended ? "Replay" : paused ? "Play" : "Pause"}
             >
-              <Icon name={paused ? "play" : "pause"} size={18} />
+              <Icon name={paused ? "play" : "pause"} size={18} className={paused ? "play-icon" : undefined} />
             </button>
-            <button className="icon-button seek-button" disabled={!file} onClick={() => void seekTo(position + 10)} title="Forward 10 seconds">
-              <Icon name="forward" size={15} /><small>10</small>
+            <button className="icon-button seek-button" disabled={!file || ended} onClick={() => void seekTo(positionRef.current + 10)} title="Forward 10 seconds">
+              <Icon name="forward" size={19} /><small>10</small>
+            </button>
+            <button className="icon-button" disabled={!file || queue.length < 2} onClick={() => void playNext()} title="Next (N)" aria-label="Next">
+              <Icon name="next" size={15} />
             </button>
           </div>
 
@@ -704,7 +1952,19 @@ export default function App() {
             <span className="time-total">/ {formatTime(duration)}</span>
           </div>
 
-          <div className="timeline-track">
+          <div
+            className="timeline-track"
+            onPointerMove={(event) => {
+              if (duration <= 0) return;
+              const rect = event.currentTarget.getBoundingClientRect();
+              const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+              setHoverSeek({ left: fraction * 100, time: fraction * duration });
+            }}
+            onPointerLeave={() => setHoverSeek(null)}
+          >
+            {hoverSeek && duration > 0 && !ended && (
+              <div className="seek-tooltip" style={{ left: `${hoverSeek.left}%` }}>{formatTime(hoverSeek.time)}</div>
+            )}
             <input
               className="seek-slider"
               aria-label="Seek through media"
@@ -713,17 +1973,40 @@ export default function App() {
               max={duration || 0}
               step="0.1"
               value={duration ? Math.min(position, duration) : 0}
-              disabled={!file || duration <= 0}
+              disabled={!file || ended || duration <= 0}
               style={{ "--progress": `${progress}%` } as CSSProperties}
-              onPointerDown={() => setScrubbing(true)}
-              onPointerUp={() => {
+              onPointerDown={(event) => {
+                scrubbingRef.current = true;
+                pendingSeekRef.current = Number(event.currentTarget.value);
+                setScrubbing(true);
+                event.currentTarget.setPointerCapture?.(event.pointerId);
+              }}
+              onPointerUp={(event) => {
+                if (!scrubbingRef.current) return;
+                const targetValue = Number(event.currentTarget.value);
+                scrubbingRef.current = false;
                 setScrubbing(false);
-                void seekTo(position);
+                pendingSeekRef.current = targetValue;
+                void seekTo(targetValue);
+              }}
+              onPointerCancel={() => {
+                if (!scrubbingRef.current) return;
+                scrubbingRef.current = false;
+                setScrubbing(false);
+                void seekTo(pendingSeekRef.current);
+              }}
+              onLostPointerCapture={() => {
+                if (!scrubbingRef.current) return;
+                scrubbingRef.current = false;
+                setScrubbing(false);
+                void seekTo(pendingSeekRef.current);
               }}
               onChange={(event) => {
                 const next = Number(event.currentTarget.value);
+                pendingSeekRef.current = next;
+                positionRef.current = next;
                 setPosition(next);
-                if (!scrubbing) void seekTo(next);
+                if (!scrubbingRef.current) void seekTo(next);
               }}
             />
           </div>
@@ -741,6 +2024,45 @@ export default function App() {
               value={muted ? 0 : volume}
               onChange={(event) => void changeVolume(Number(event.currentTarget.value))}
             />
+            <button
+              className={`speed-button ${activePopover === "speed" ? "selected" : ""}`}
+              disabled={!file || ended}
+              onClick={() => setActivePopover((current) => (current === "speed" ? null : "speed"))}
+              title="Playback speed"
+              aria-label={`Playback speed ${formatSpeed(speed)}`}
+              aria-expanded={activePopover === "speed"}
+            >
+              {formatSpeed(speed)}
+            </button>
+            <button
+              className={`icon-button ${activePopover === "tracks" ? "selected" : ""}`}
+              disabled={!file || ended || !hasSelectableTracks}
+              onClick={() => setActivePopover((current) => (current === "tracks" ? null : "tracks"))}
+              title="Audio and subtitle tracks"
+              aria-label="Audio and subtitle tracks"
+              aria-expanded={activePopover === "tracks"}
+            >
+              <Icon name="tracks" size={15} />
+            </button>
+            <button
+              className="icon-button"
+              disabled={!file || ended || !hasVisual}
+              onClick={() => void captureScreenshot()}
+              title="Screenshot (C)"
+              aria-label="Take screenshot"
+            >
+              <Icon name="camera" size={15} />
+            </button>
+            <button
+              className={`icon-button ${queueOpen ? "selected" : ""}`}
+              onClick={() => setQueueOpen((open) => !open)}
+              title="Play queue (Q)"
+              aria-label="Play queue"
+              aria-pressed={queueOpen}
+            >
+              <Icon name="queue" size={15} />
+              {queue.length > 1 && <span className="badge">{queue.length}</span>}
+            </button>
             <button className="icon-button fullscreen-button" onClick={() => void toggleFullscreen()} title="Fullscreen">
               <Icon name="fullscreen" size={15} />
             </button>

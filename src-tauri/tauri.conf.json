@@ -25,7 +25,9 @@
         "backgroundColor": [0, 0, 0, 0]
       }
     ],
-    "security": { "csp": null }
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
+    }
   },
   "bundle": {
     "active": true,
@@ -37,7 +39,7 @@
     ],
     "resources": {
       "../mpv-dev/libmpv-2.dll": "libmpv-2.dll",
-      "resources/yt-dlp.exe": "resources/yt-dlp.exe"
+      "resources/yt-dlp": "resources/yt-dlp"
     }
   }
 }

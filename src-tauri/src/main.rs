@@ -2,14 +2,44 @@
 
 mod media;
 
-use media::{resolve_youtube_stream, MediaPlayer, PlaybackState};
+use media::{
+    current_unix_secs, resolve_youtube_stream, store_cached_youtube_stream, youtube_artwork_accent,
+    MediaPlayer, PlaybackState, ResolvedYoutubeStream,
+};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
+
+struct AppState {
+    player: Arc<Mutex<MediaPlayer>>,
+    latest_load_id: Arc<AtomicU64>,
+    initial_file: Mutex<Option<String>>,
+    youtube_cache: Arc<Mutex<HashMap<String, ResolvedYoutubeStream>>>,
+}
+
+#[derive(Serialize)]
+struct YoutubeOpenResult {
+    opened: bool,
+    title: Option<String>,
+    accent: Option<String>,
+}
+
+fn find_initial_cli_file() -> Option<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+        .map(|path| path.to_string_lossy().into_owned())
+}
 
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            take_initial_file,
             open_media,
             open_youtube,
             get_adaptive_accent,
@@ -17,6 +47,13 @@ fn main() {
             get_playback_state,
             seek,
             set_volume,
+            set_speed,
+            set_audio_track,
+            set_subtitle_track,
+            set_subtitle_delay,
+            set_equalizer,
+            take_screenshot,
+            set_muted,
             toggle_mute
         ])
         .setup(|app| {
@@ -32,7 +69,12 @@ fn main() {
             #[cfg(not(windows))]
             let window_id = None;
 
-            app.manage(Arc::new(Mutex::new(MediaPlayer::new(window_id)?)));
+            app.manage(AppState {
+                player: Arc::new(Mutex::new(MediaPlayer::new(window_id)?)),
+                latest_load_id: Arc::new(AtomicU64::new(0)),
+                initial_file: Mutex::new(find_initial_cli_file()),
+                youtube_cache: Arc::new(Mutex::new(HashMap::new())),
+            });
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -40,6 +82,9 @@ fn main() {
 }
 
 fn configure_libmpv_search_path(app: &tauri::App) -> Result<(), String> {
+    // libmpv-2.dll is statically imported, so Windows resolves it from the executable
+    // directory before main() runs (ensured by build.rs and tauri.conf.json). Calling
+    // SetDllDirectoryW here removes the CWD from the search order and locates companion DLLs.
     let executable =
         std::env::current_exe().map_err(|error| format!("Could not locate TM Player: {error}"))?;
     let executable_dir = executable
@@ -50,17 +95,8 @@ fn configure_libmpv_search_path(app: &tauri::App) -> Result<(), String> {
         .resource_dir()
         .map_err(|error| format!("Could not locate TM Player resources: {error}"))?;
 
-    let candidates = [
-        executable_dir.to_path_buf(),
-        executable_dir.join("resources"),
-        executable_dir.join("_up_").join("mpv-dev"),
-        resource_dir.clone(),
-        resource_dir.join("mpv-dev"),
-        resource_dir.join("_up_").join("mpv-dev"),
-    ];
-
-    let dll_directory = candidates
-        .iter()
+    let dll_directory = [executable_dir.to_path_buf(), resource_dir]
+        .into_iter()
         .find(|directory| directory.join("libmpv-2.dll").is_file())
         .ok_or_else(|| "The bundled libmpv-2.dll is missing. Reinstall TM Player.".to_string())?;
 
@@ -83,17 +119,34 @@ fn configure_libmpv_search_path(app: &tauri::App) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn take_initial_file(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    Ok(state
+        .initial_file
+        .lock()
+        .map_err(|_| "initial file lock failed".to_string())?
+        .take())
+}
+
+#[tauri::command]
 async fn open_media(
     path: String,
-    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
-) -> Result<(), String> {
-    let player = Arc::clone(&*player);
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    let load_id = state.latest_load_id.fetch_add(1, Ordering::AcqRel) + 1;
+    let player = Arc::clone(&state.player);
+    let latest_load_id = Arc::clone(&state.latest_load_id);
     tauri::async_runtime::spawn_blocking(move || {
-        player
+        if latest_load_id.load(Ordering::Acquire) != load_id {
+            return Ok(false);
+        }
+        let mut guard = player
             .lock()
-            .map_err(|_| "media player lock failed".to_string())?
-            .open(&path)
-            .map_err(|error| error.to_string())
+            .map_err(|_| "media player lock failed".to_string())?;
+        if latest_load_id.load(Ordering::Acquire) != load_id {
+            return Ok(false);
+        }
+        guard.open(&path).map_err(|error| error.to_string())?;
+        Ok(true)
     })
     .await
     .map_err(|error| format!("Media opening failed: {error}"))?
@@ -102,16 +155,77 @@ async fn open_media(
 #[tauri::command]
 async fn open_youtube(
     url: String,
-    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
-) -> Result<(), String> {
-    let player = Arc::clone(&*player);
+    fetch_accent: bool,
+    bypass_cache: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<YoutubeOpenResult, String> {
+    let load_id = state.latest_load_id.fetch_add(1, Ordering::AcqRel) + 1;
+    let player = Arc::clone(&state.player);
+    let latest_load_id = Arc::clone(&state.latest_load_id);
+    let youtube_cache = Arc::clone(&state.youtube_cache);
+    let bypass_cache = bypass_cache.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let stream = resolve_youtube_stream(&url)?;
-        player
+        let cache_key = url.trim().to_owned();
+        let cached = if bypass_cache {
+            if let Ok(mut cache) = youtube_cache.lock() {
+                cache.remove(&cache_key);
+            }
+            None
+        } else {
+            let now = current_unix_secs();
+            youtube_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.get(&cache_key).filter(|entry| entry.is_fresh(now)).cloned())
+        };
+
+        let mut stream = match cached {
+            Some(mut entry) => {
+                if fetch_accent && !entry.accent_attempted {
+                    entry.accent = youtube_artwork_accent(&cache_key).ok().flatten();
+                    entry.accent_attempted = true;
+                    if let Ok(mut cache) = youtube_cache.lock() {
+                        store_cached_youtube_stream(&mut cache, cache_key.clone(), entry.clone());
+                    }
+                }
+                entry
+            }
+            None => {
+                let resolved = resolve_youtube_stream(&cache_key, fetch_accent)?;
+                if let Ok(mut cache) = youtube_cache.lock() {
+                    store_cached_youtube_stream(&mut cache, cache_key.clone(), resolved.clone());
+                }
+                resolved
+            }
+        };
+
+        let title = stream.title.take();
+        let accent = stream.accent.take();
+        if latest_load_id.load(Ordering::Acquire) != load_id {
+            return Ok(YoutubeOpenResult {
+                opened: false,
+                title: None,
+                accent: None,
+            });
+        }
+        let mut guard = player
             .lock()
-            .map_err(|_| "media player lock failed".to_string())?
+            .map_err(|_| "media player lock failed".to_string())?;
+        if latest_load_id.load(Ordering::Acquire) != load_id {
+            return Ok(YoutubeOpenResult {
+                opened: false,
+                title: None,
+                accent: None,
+            });
+        }
+        guard
             .open_youtube_stream(stream)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(YoutubeOpenResult {
+            opened: true,
+            title,
+            accent,
+        })
     })
     .await
     .map_err(|error| format!("YouTube stream resolution failed: {error}"))?
@@ -120,66 +234,192 @@ async fn open_youtube(
 #[tauri::command]
 async fn get_adaptive_accent(
     source: String,
-    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
-    let player = Arc::clone(&*player);
+    let player = Arc::clone(&state.player);
     tauri::async_runtime::spawn_blocking(move || {
         if source.starts_with("https://") {
             return media::youtube_artwork_accent(&source);
         }
-        player
-            .lock()
-            .map_err(|_| "media player lock failed".to_string())?
-            .capture_artwork_accent()
+        let screenshot_path = {
+            let guard = player
+                .lock()
+                .map_err(|_| "media player lock failed".to_string())?;
+            guard.prepare_artwork_screenshot()?
+        };
+        let Some(path) = screenshot_path else {
+            return Ok(None);
+        };
+        media::read_artwork_accent_and_cleanup(&path)
     })
     .await
     .map_err(|error| format!("Artwork capture failed: {error}"))?
 }
 
 #[tauri::command]
-fn toggle_playback(player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>) -> Result<(), String> {
-    player
-        .lock()
-        .map_err(|_| "media player lock failed".to_string())?
-        .toggle_pause()
-        .map_err(|error| error.to_string())
+async fn toggle_playback(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .toggle_pause()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Playback toggle failed: {error}"))?
 }
 
 #[tauri::command]
-fn get_playback_state(
-    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+async fn get_playback_state(
+    state: tauri::State<'_, AppState>,
 ) -> Result<Option<PlaybackState>, String> {
-    player
-        .lock()
-        .map_err(|_| "media player lock failed".to_string())?
-        .playback_state()
-        .map_err(|error| error.to_string())
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .playback_state()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Playback state check failed: {error}"))?
 }
 
 #[tauri::command]
-fn seek(seconds: f64, player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>) -> Result<(), String> {
-    player
-        .lock()
-        .map_err(|_| "media player lock failed".to_string())?
-        .seek(seconds)
+async fn seek(seconds: f64, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .seek(seconds)
+    })
+    .await
+    .map_err(|error| format!("Seek failed: {error}"))?
 }
 
 #[tauri::command]
-fn set_volume(
-    volume: f64,
-    player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>,
+async fn set_volume(volume: f64, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_volume(volume)
+    })
+    .await
+    .map_err(|error| format!("Volume update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_speed(speed: f64, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_speed(speed)
+    })
+    .await
+    .map_err(|error| format!("Playback speed update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_audio_track(track_id: i64, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_audio_track(track_id)
+    })
+    .await
+    .map_err(|error| format!("Audio track update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_subtitle_track(
+    track_id: Option<i64>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    player
-        .lock()
-        .map_err(|_| "media player lock failed".to_string())?
-        .set_volume(volume)
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_subtitle_track(track_id)
+    })
+    .await
+    .map_err(|error| format!("Subtitle track update failed: {error}"))?
 }
 
 #[tauri::command]
-fn toggle_mute(player: tauri::State<'_, Arc<Mutex<MediaPlayer>>>) -> Result<(), String> {
-    player
-        .lock()
-        .map_err(|_| "media player lock failed".to_string())?
-        .toggle_mute()
-        .map_err(|error| error.to_string())
+async fn set_subtitle_delay(
+    seconds: f64,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_subtitle_delay(seconds)
+    })
+    .await
+    .map_err(|error| format!("Subtitle delay update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_equalizer(gains: Vec<f64>, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_equalizer(&gains)
+    })
+    .await
+    .map_err(|error| format!("Equalizer update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn take_screenshot(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .take_screenshot()
+    })
+    .await
+    .map_err(|error| format!("Screenshot failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_muted(muted: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_muted(muted)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Mute update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn toggle_mute(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .toggle_mute()
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Mute toggle failed: {error}"))?
 }

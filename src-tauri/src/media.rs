@@ -2,14 +2,102 @@ use image::DynamicImage;
 use libmpv::Mpv;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 static ARTWORK_CAPTURE_ID: AtomicU64 = AtomicU64::new(0);
 const MAX_ARTWORK_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ARTWORK_PIXELS: u64 = 32_000_000;
+const YT_DLP_TIMEOUT: Duration = Duration::from_secs(90);
+const YT_DLP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const YT_DLP_FORMAT: &str =
+    "bestvideo[height<=1080][vcodec!*=av01]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best";
+const YT_STREAM_CACHE_LIMIT: usize = 32;
+const YT_STREAM_EXPIRY_MARGIN_SECS: u64 = 300;
+const YT_STREAM_DEFAULT_TTL_SECS: u64 = 600;
+
+type ColorBin = (u8, u8, u8);
+type ColorAccumulator = (u32, u32, u32, u32);
+
+const MPV_FORMAT_STRING: c_int = 1;
+const MPV_FORMAT_INT64: c_int = 4;
+const MPV_FORMAT_NODE_ARRAY: c_int = 7;
+const MPV_FORMAT_NODE_MAP: c_int = 8;
+
+const MPV_EVENT_START_FILE: c_int = 6;
+const MPV_EVENT_END_FILE: c_int = 7;
+
+const MPV_END_FILE_REASON_EOF: c_int = 0;
+const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union MpvNodeData {
+    string: *mut c_char,
+    flag: c_int,
+    int64: i64,
+    double_: c_double,
+    list: *mut MpvNodeList,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MpvNode {
+    u: MpvNodeData,
+    format: c_int,
+}
+
+#[repr(C)]
+struct MpvNodeList {
+    num: c_int,
+    values: *mut MpvNode,
+    keys: *mut *mut c_char,
+}
+
+#[repr(C)]
+struct MpvEventStartFile {
+    playlist_entry_id: i64,
+}
+
+#[repr(C)]
+struct MpvEventEndFile {
+    reason: c_int,
+    error: c_int,
+    playlist_entry_id: i64,
+    playlist_insert_id: i64,
+    playlist_insert_num_entries: c_int,
+}
+
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+extern "C" {
+    fn mpv_command(ctx: *mut c_void, args: *const *const c_char) -> c_int;
+    fn mpv_command_node(ctx: *mut c_void, args: *mut MpvNode, result: *mut MpvNode) -> c_int;
+    fn mpv_free_node_contents(node: *mut MpvNode);
+    fn mpv_wait_event(ctx: *mut c_void, timeout: c_double) -> *mut MpvEvent;
+    fn mpv_error_string(error: c_int) -> *const c_char;
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct MediaTrack {
+    id: i64,
+    track_type: String,
+    title: Option<String>,
+    lang: Option<String>,
+    codec: Option<String>,
+    selected: bool,
+}
 
 #[derive(Serialize)]
 pub struct PlaybackState {
@@ -18,15 +106,79 @@ pub struct PlaybackState {
     paused: bool,
     volume: f64,
     muted: bool,
+    ended: bool,
+    error: Option<String>,
+    has_visual: bool,
+    speed: f64,
+    tracks: Vec<MediaTrack>,
 }
 
 pub struct MediaPlayer {
     mpv: Mpv,
+    expected_entry_id: Option<i64>,
+    ended: bool,
+    last_error: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct ResolvedYoutubeStream {
     video_url: String,
     audio_url: Option<String>,
+    pub title: Option<String>,
+    pub accent: Option<String>,
+    pub accent_attempted: bool,
+    expires_at: u64,
+}
+
+impl ResolvedYoutubeStream {
+    pub fn is_fresh(&self, now_secs: u64) -> bool {
+        now_secs < self.expires_at
+    }
+}
+
+pub fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn stream_expiry_unix_secs(video_url: &str, audio_url: Option<&str>, now_secs: u64) -> u64 {
+    let parse_expire = |raw: &str| -> Option<u64> {
+        let parsed = Url::parse(raw).ok()?;
+        parsed
+            .query_pairs()
+            .find(|(key, _)| key == "expire")
+            .and_then(|(_, value)| value.parse::<u64>().ok())
+    };
+    let earliest = [Some(video_url), audio_url]
+        .into_iter()
+        .flatten()
+        .filter_map(parse_expire)
+        .min();
+    match earliest {
+        Some(expire) => expire.saturating_sub(YT_STREAM_EXPIRY_MARGIN_SECS),
+        None => now_secs.saturating_add(YT_STREAM_DEFAULT_TTL_SECS),
+    }
+}
+
+pub fn store_cached_youtube_stream(
+    cache: &mut HashMap<String, ResolvedYoutubeStream>,
+    key: String,
+    stream: ResolvedYoutubeStream,
+) {
+    let now = current_unix_secs();
+    cache.retain(|_, entry| entry.is_fresh(now));
+    if cache.len() >= YT_STREAM_CACHE_LIMIT && !cache.contains_key(&key) {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.expires_at)
+            .map(|(entry_key, _)| entry_key.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(key, stream);
 }
 
 impl MediaPlayer {
@@ -40,25 +192,187 @@ impl MediaPlayer {
             }
             Ok(())
         })?;
-        Ok(Self { mpv })
+        Ok(Self {
+            mpv,
+            expected_entry_id: None,
+            ended: false,
+            last_error: None,
+        })
     }
 
     pub fn open(&mut self, path: &str) -> Result<(), libmpv::Error> {
-        let path = escape_command_argument(path);
-        self.mpv.command("loadfile", &[&path])
+        self.drain_events();
+        let entry_id = self.load_file(path, None)?;
+        self.expected_entry_id = entry_id;
+        self.ended = false;
+        self.last_error = None;
+        self.mpv.set_property("pause", false)?;
+        Ok(())
     }
 
     pub fn open_youtube_stream(
         &mut self,
         stream: ResolvedYoutubeStream,
     ) -> Result<(), libmpv::Error> {
-        let video_url = escape_command_argument(&stream.video_url);
-        if let Some(audio_url) = stream.audio_url {
-            let options = escape_command_argument(&format!("audio-file={audio_url}"));
-            self.mpv
-                .command("loadfile", &[&video_url, "replace", "-1", &options])
+        self.drain_events();
+        let entry_id = self.load_file(&stream.video_url, stream.audio_url.as_deref())?;
+        self.expected_entry_id = entry_id;
+        self.ended = false;
+        self.last_error = None;
+        self.mpv.set_property("pause", false)?;
+        Ok(())
+    }
+
+    fn load_file(&self, url: &str, audio_url: Option<&str>) -> Result<Option<i64>, libmpv::Error> {
+        let cmd = CString::new("loadfile")?;
+        let url = CString::new(url)?;
+        let flags = CString::new("replace")?;
+        let mut nodes = vec![
+            MpvNode {
+                u: MpvNodeData {
+                    string: cmd.as_ptr().cast_mut(),
+                },
+                format: MPV_FORMAT_STRING,
+            },
+            MpvNode {
+                u: MpvNodeData {
+                    string: url.as_ptr().cast_mut(),
+                },
+                format: MPV_FORMAT_STRING,
+            },
+            MpvNode {
+                u: MpvNodeData {
+                    string: flags.as_ptr().cast_mut(),
+                },
+                format: MPV_FORMAT_STRING,
+            },
+        ];
+
+        // Keep CStrings and map storage alive until mpv_command_node returns.
+        let audio_key: CString;
+        let audio_val: CString;
+        let mut opt_key_ptr: *mut c_char;
+        let mut opt_val_node: MpvNode;
+        let mut opt_list: MpvNodeList;
+
+        if let Some(audio) = audio_url {
+            audio_key = CString::new("audio-file")?;
+            audio_val = CString::new(audio)?;
+            opt_key_ptr = audio_key.as_ptr().cast_mut();
+            opt_val_node = MpvNode {
+                u: MpvNodeData {
+                    string: audio_val.as_ptr().cast_mut(),
+                },
+                format: MPV_FORMAT_STRING,
+            };
+            opt_list = MpvNodeList {
+                num: 1,
+                values: &mut opt_val_node,
+                keys: &mut opt_key_ptr,
+            };
+            nodes.push(MpvNode {
+                u: MpvNodeData { int64: -1 },
+                format: MPV_FORMAT_INT64,
+            });
+            nodes.push(MpvNode {
+                u: MpvNodeData {
+                    list: &mut opt_list,
+                },
+                format: MPV_FORMAT_NODE_MAP,
+            });
+        }
+
+        let mut arg_list = MpvNodeList {
+            num: nodes.len() as c_int,
+            values: nodes.as_mut_ptr(),
+            keys: std::ptr::null_mut(),
+        };
+        let mut args_node = MpvNode {
+            u: MpvNodeData {
+                list: &mut arg_list,
+            },
+            format: MPV_FORMAT_NODE_ARRAY,
+        };
+        let mut result = MpvNode {
+            u: MpvNodeData { int64: 0 },
+            format: 0,
+        };
+
+        let status = unsafe {
+            mpv_command_node(
+                self.mpv.ctx.as_ptr().cast::<c_void>(),
+                &mut args_node,
+                &mut result,
+            )
+        };
+        if status < 0 {
+            return Err(libmpv::Error::Raw(status));
+        }
+
+        let entry_id = extract_playlist_entry_id(&result);
+        unsafe { mpv_free_node_contents(&mut result) };
+        Ok(entry_id)
+    }
+
+    fn run_command(&self, args: &[&str]) -> Result<(), libmpv::Error> {
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|arg| CString::new(*arg))
+            .collect::<Result<_, _>>()?;
+        let mut ptrs: Vec<*const c_char> = c_args.iter().map(|arg| arg.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+
+        let status = unsafe { mpv_command(self.mpv.ctx.as_ptr().cast::<c_void>(), ptrs.as_ptr()) };
+        if status < 0 {
+            Err(libmpv::Error::Raw(status))
         } else {
-            self.mpv.command("loadfile", &[&video_url])
+            Ok(())
+        }
+    }
+
+    fn drain_events(&mut self) {
+        let ctx = self.mpv.ctx.as_ptr().cast::<c_void>();
+        loop {
+            let event_ptr = unsafe { mpv_wait_event(ctx, 0.0) };
+            if event_ptr.is_null() {
+                break;
+            }
+            let event = unsafe { &*event_ptr };
+            if event.event_id == 0 {
+                break;
+            }
+
+            match event.event_id {
+                MPV_EVENT_START_FILE if !event.data.is_null() => {
+                    let start = unsafe { &*(event.data.cast::<MpvEventStartFile>()) };
+                    if self.expected_entry_id.is_none()
+                        || self.expected_entry_id == Some(start.playlist_entry_id)
+                    {
+                        self.ended = false;
+                        self.last_error = None;
+                    }
+                }
+                MPV_EVENT_END_FILE if !event.data.is_null() => {
+                    let end = unsafe { &*(event.data.cast::<MpvEventEndFile>()) };
+                    let is_current = self.expected_entry_id.is_none()
+                        || self.expected_entry_id == Some(end.playlist_entry_id);
+                    if !is_current {
+                        continue;
+                    }
+                    match end.reason {
+                        MPV_END_FILE_REASON_EOF => {
+                            self.ended = true;
+                        }
+                        MPV_END_FILE_REASON_ERROR => {
+                            self.ended = true;
+                            let message = mpv_error_message(end.error);
+                            self.last_error = Some(format!("Playback failed: {message}"));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -67,10 +381,31 @@ impl MediaPlayer {
         self.mpv.set_property("pause", !paused)
     }
 
-    pub fn playback_state(&self) -> Result<Option<PlaybackState>, libmpv::Error> {
+    pub fn playback_state(&mut self) -> Result<Option<PlaybackState>, libmpv::Error> {
+        self.drain_events();
+
         let position = match self.mpv.get_property("time-pos") {
             Ok(position) => position,
-            Err(error) if is_property_unavailable(&error) => return Ok(None),
+            Err(error) if is_property_unavailable(&error) => {
+                if self.ended || self.last_error.is_some() {
+                    let volume = self.mpv.get_property("volume").unwrap_or(70.0);
+                    let muted = self.mpv.get_property("mute").unwrap_or(false);
+                    let speed = self.mpv.get_property("speed").unwrap_or(1.0);
+                    return Ok(Some(PlaybackState {
+                        position: 0.0,
+                        duration: None,
+                        paused: true,
+                        volume,
+                        muted,
+                        ended: self.ended,
+                        error: self.last_error.take(),
+                        has_visual: false,
+                        speed,
+                        tracks: Vec::new(),
+                    }));
+                }
+                return Ok(None);
+            }
             Err(error) => return Err(error),
         };
         let duration = match self.mpv.get_property("duration") {
@@ -78,6 +413,8 @@ impl MediaPlayer {
             Err(error) if is_property_unavailable(&error) => None,
             Err(error) => return Err(error),
         };
+        let (has_visual, tracks) = self.inspect_tracks();
+        let speed = self.mpv.get_property("speed").unwrap_or(1.0);
 
         Ok(Some(PlaybackState {
             position,
@@ -85,7 +422,71 @@ impl MediaPlayer {
             paused: self.mpv.get_property("pause")?,
             volume: self.mpv.get_property("volume")?,
             muted: self.mpv.get_property("mute")?,
+            ended: self.ended,
+            error: self.last_error.take(),
+            has_visual,
+            speed,
+            tracks,
         }))
+    }
+
+    fn inspect_tracks(&self) -> (bool, Vec<MediaTrack>) {
+        let track_count: i64 = self.mpv.get_property("track-list/count").unwrap_or(0);
+        let mut has_visual = false;
+        let mut tracks = Vec::new();
+
+        for index in 0..track_count {
+            let track_type: String =
+                match self.mpv.get_property(&format!("track-list/{index}/type")) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                };
+            let selected: bool = self
+                .mpv
+                .get_property(&format!("track-list/{index}/selected"))
+                .unwrap_or(false);
+
+            if track_type == "video" {
+                if selected {
+                    has_visual = true;
+                }
+                continue;
+            }
+            if track_type != "audio" && track_type != "sub" {
+                continue;
+            }
+
+            let id: i64 = match self.mpv.get_property(&format!("track-list/{index}/id")) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let title = self
+                .mpv
+                .get_property::<String>(&format!("track-list/{index}/title"))
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            let lang = self
+                .mpv
+                .get_property::<String>(&format!("track-list/{index}/lang"))
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            let codec = self
+                .mpv
+                .get_property::<String>(&format!("track-list/{index}/codec"))
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+
+            tracks.push(MediaTrack {
+                id,
+                track_type,
+                title,
+                lang,
+                codec,
+                selected,
+            });
+        }
+
+        (has_visual, tracks)
     }
 
     pub fn seek(&mut self, seconds: f64) -> Result<(), String> {
@@ -93,8 +494,7 @@ impl MediaPlayer {
             return Err("Seek position must be a non-negative number".to_string());
         }
 
-        self.mpv
-            .command("seek", &[&seconds.to_string(), "absolute+exact"])
+        self.run_command(&["seek", &seconds.to_string(), "absolute+exact"])
             .map_err(|error| error.to_string())
     }
 
@@ -108,12 +508,107 @@ impl MediaPlayer {
             .map_err(|error| error.to_string())
     }
 
+    pub fn set_speed(&mut self, speed: f64) -> Result<(), String> {
+        if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+            return Err("Playback speed must be between 0.25 and 4".to_string());
+        }
+
+        self.mpv
+            .set_property("speed", speed)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn set_audio_track(&mut self, track_id: i64) -> Result<(), String> {
+        if track_id < 1 {
+            return Err("Audio track ID must be positive".to_string());
+        }
+
+        self.mpv
+            .set_property("aid", track_id)
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn set_subtitle_track(&mut self, track_id: Option<i64>) -> Result<(), String> {
+        match track_id {
+            Some(id) if id >= 1 => self
+                .mpv
+                .set_property("sid", id)
+                .map_err(|error| error.to_string()),
+            Some(_) => Err("Subtitle track ID must be positive".to_string()),
+            None => self
+                .mpv
+                .set_property("sid", "no")
+                .map_err(|error| error.to_string()),
+        }
+    }
+
+    pub fn set_subtitle_delay(&mut self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() || !(-60.0..=60.0).contains(&seconds) {
+            return Err("Subtitle delay must be between -60 and 60 seconds".to_string());
+        }
+
+        self.mpv
+            .set_property("sub-delay", seconds)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Applies a 10-band graphic equalizer. All-zero gains clear the filter.
+    pub fn set_equalizer(&mut self, gains: &[f64]) -> Result<(), String> {
+        const BANDS: [u32; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+        if gains.len() != BANDS.len() {
+            return Err("Equalizer needs exactly 10 band gains".to_string());
+        }
+        if gains.iter().any(|gain| !gain.is_finite() || !(-12.0..=12.0).contains(gain)) {
+            return Err("Equalizer gains must be between -12 and 12 dB".to_string());
+        }
+
+        let filter = if gains.iter().all(|gain| gain.abs() < 0.05) {
+            String::new()
+        } else {
+            let bands: Vec<String> = BANDS
+                .iter()
+                .zip(gains)
+                .filter(|(_, gain)| gain.abs() >= 0.05)
+                .map(|(freq, gain)| format!("equalizer=f={freq}:width_type=o:w=1:g={gain:.1}"))
+                .collect();
+            format!("lavfi=[{}]", bands.join(","))
+        };
+
+        self.mpv
+            .set_property("af", filter.as_str())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Saves the current frame (with subtitles) to Pictures/TM Player and returns the path.
+    pub fn take_screenshot(&self) -> Result<String, String> {
+        let base = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .ok_or_else(|| "Could not locate your home folder.".to_string())?;
+        let directory = base.join("Pictures").join("TM Player");
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("Could not create screenshot folder: {error}"))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let path = directory.join(format!("TM Player {stamp}.png"));
+        let path_str = path.to_string_lossy().into_owned();
+        self.run_command(&["screenshot-to-file", &path_str, "subtitles"])
+            .map_err(|error| format!("Screenshot failed: {error}"))?;
+        Ok(path_str)
+    }
+
+    pub fn set_muted(&mut self, muted: bool) -> Result<(), libmpv::Error> {
+        self.mpv.set_property("mute", muted)
+    }
+
     pub fn toggle_mute(&mut self) -> Result<(), libmpv::Error> {
         let muted: bool = self.mpv.get_property("mute")?;
         self.mpv.set_property("mute", !muted)
     }
 
-    pub fn capture_artwork_accent(&self) -> Result<Option<String>, String> {
+    pub fn prepare_artwork_screenshot(&self) -> Result<Option<PathBuf>, String> {
         let track_count: i64 = self
             .mpv
             .get_property("track-list/count")
@@ -123,17 +618,23 @@ impl MediaPlayer {
         }
         let mut has_album_art = false;
         for track in 0..track_count {
-            let track_type: String = self
-                .mpv
-                .get_property(&format!("track-list/{track}/type"))
-                .map_err(|error| error.to_string())?;
+            let track_type: String = match self.mpv.get_property(&format!("track-list/{track}/type"))
+            {
+                Ok(track_type) => track_type,
+                Err(error) if is_property_unavailable(&error) => continue,
+                Err(error) => return Err(error.to_string()),
+            };
             if track_type != "video" {
                 continue;
             }
-            let is_album_art: bool = self
+            let is_album_art: bool = match self
                 .mpv
                 .get_property(&format!("track-list/{track}/albumart"))
-                .map_err(|error| error.to_string())?;
+            {
+                Ok(is_album_art) => is_album_art,
+                Err(error) if is_property_unavailable(&error) => continue,
+                Err(error) => return Err(error.to_string()),
+            };
             if is_album_art {
                 has_album_art = true;
                 break;
@@ -148,8 +649,8 @@ impl MediaPlayer {
             "tm-player-artwork-{}-{capture_id}.png",
             std::process::id()
         ));
-        let path_argument = escape_command_argument(&path.to_string_lossy());
-        if let Err(error) = self.mpv.command("screenshot-to-file", &[&path_argument]) {
+        let path_str = path.to_string_lossy();
+        if let Err(error) = self.run_command(&["screenshot-to-file", &path_str]) {
             if let Err(cleanup_error) = std::fs::remove_file(&path) {
                 if cleanup_error.kind() != std::io::ErrorKind::NotFound {
                     return Err(format!(
@@ -160,19 +661,60 @@ impl MediaPlayer {
             return Err(error.to_string());
         }
 
-        let image_result = load_artwork_image(&path)
-            .map_err(|error| format!("Could not read the current artwork: {error}"));
-        let cleanup_result = std::fs::remove_file(&path)
-            .map_err(|error| format!("Could not remove temporary artwork: {error}"));
-        let image = match (image_result, cleanup_result) {
-            (Ok(image), Ok(())) => image,
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
-            (Err(error), Err(cleanup_error)) => {
-                return Err(format!("{error}; {cleanup_error}"));
-            }
-        };
+        Ok(Some(path))
+    }
+}
 
-        Ok(dominant_artwork_accent(&image))
+pub fn read_artwork_accent_and_cleanup(path: &Path) -> Result<Option<String>, String> {
+    let image_result = load_artwork_image(path)
+        .map_err(|error| format!("Could not read the current artwork: {error}"));
+    let cleanup_result = std::fs::remove_file(path)
+        .map_err(|error| format!("Could not remove temporary artwork: {error}"));
+    let image = match (image_result, cleanup_result) {
+        (Ok(image), Ok(())) => image,
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+        (Err(error), Err(cleanup_error)) => {
+            return Err(format!("{error}; {cleanup_error}"));
+        }
+    };
+
+    Ok(dominant_artwork_accent(&image))
+}
+
+fn extract_playlist_entry_id(node: &MpvNode) -> Option<i64> {
+    if node.format != MPV_FORMAT_NODE_MAP {
+        return None;
+    }
+    let list_ptr = unsafe { node.u.list };
+    if list_ptr.is_null() {
+        return None;
+    }
+    let list = unsafe { &*list_ptr };
+    if list.num <= 0 || list.keys.is_null() || list.values.is_null() {
+        return None;
+    }
+    for index in 0..list.num as usize {
+        let key_ptr = unsafe { *list.keys.add(index) };
+        if key_ptr.is_null() {
+            continue;
+        }
+        let key = unsafe { CStr::from_ptr(key_ptr) }.to_str().ok()?;
+        if key == "playlist_entry_id" {
+            let value = unsafe { *list.values.add(index) };
+            if value.format == MPV_FORMAT_INT64 {
+                return Some(unsafe { value.u.int64 });
+            }
+        }
+    }
+    None
+}
+
+fn mpv_error_message(error_code: c_int) -> String {
+    let ptr = unsafe { mpv_error_string(error_code) };
+    if ptr.is_null() {
+        format!("error code {error_code}")
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
     }
 }
 
@@ -185,7 +727,7 @@ fn is_property_unavailable(error: &libmpv::Error) -> bool {
 
 fn dominant_artwork_accent(image: &DynamicImage) -> Option<String> {
     let sample = image.thumbnail(48, 48).to_rgb8();
-    let mut bins: HashMap<(u8, u8, u8), (u32, u32, u32, u32)> = HashMap::new();
+    let mut bins: HashMap<ColorBin, ColorAccumulator> = HashMap::new();
 
     for pixel in sample.pixels() {
         let [red, green, blue] = pixel.0;
@@ -251,50 +793,257 @@ fn vivid_color(red: u8, green: u8, blue: u8) -> (u8, u8, u8) {
     )
 }
 
-pub fn resolve_youtube_stream(input: &str) -> Result<ResolvedYoutubeStream, String> {
-    let url = validate_youtube_url(input)?;
-    let yt_dlp = find_bundled_yt_dlp()?;
-    let output = Command::new(yt_dlp)
-        .args([
-            "--no-warnings",
-            "--no-color",
-            "--quiet",
-            "--no-playlist",
-            "--format",
-            "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-            "--get-url",
-        ])
-        .arg(url.as_str())
-        .output()
-        .map_err(|error| format!("Could not start the bundled yt-dlp helper: {error}"))?;
-
-    if !output.status.success() {
-        let details = String::from_utf8_lossy(&output.stderr);
-        let details = details.trim();
-        return Err(if details.is_empty() {
-            "yt-dlp could not resolve this YouTube URL.".to_string()
-        } else {
-            format!("yt-dlp could not resolve this YouTube URL: {details}")
-        });
+fn configure_yt_dlp_command(yt_dlp: &Path) -> Command {
+    let mut command = Command::new(yt_dlp);
+    command
+        .arg("--ignore-config")
+        .arg("--encoding")
+        .arg("utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
+    command
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stream_urls: Vec<_> = stdout
+fn run_command_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    context: &str,
+) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Could not start {context}: {error}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!(
+                        "{context} timed out after {} seconds.",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(YT_DLP_POLL_INTERVAL);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("Failed while waiting for {context}: {error}"));
+            }
+        }
+    };
+
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_thumbnail_accent_from_dir(directory: &Path) -> Result<Option<String>, String> {
+    let mut image_path = None;
+    for entry in std::fs::read_dir(directory)
+        .map_err(|error| format!("Could not inspect downloaded artwork: {error}"))?
+    {
+        let path = entry
+            .map_err(|error| format!("Could not inspect downloaded artwork: {error}"))?
+            .path();
+        if is_supported_image(&path) {
+            image_path = Some(path);
+            break;
+        }
+    }
+    let Some(image_path) = image_path else {
+        return Ok(None);
+    };
+    let image = load_artwork_image(&image_path)
+        .map_err(|error| format!("Could not decode downloaded artwork: {error}"))?;
+    Ok(dominant_artwork_accent(&image))
+}
+
+fn parse_yt_dlp_output(stdout: &str) -> Result<(String, Option<String>, Option<String>), String> {
+    let lines: Vec<&str> = stdout
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
-    if !(1..=2).contains(&stream_urls.len()) {
+    if lines.is_empty() {
         return Err("yt-dlp did not return playable YouTube video and audio streams.".to_string());
     }
 
-    Ok(ResolvedYoutubeStream {
-        video_url: validate_resolved_stream_url(stream_urls[0])?,
-        audio_url: stream_urls
+    let (title, url_lines) = if lines.len() >= 2 && !lines[0].starts_with("http") {
+        let parsed_title = serde_json::from_str::<Option<String>>(lines[0])
+            .ok()
+            .flatten()
+            .or_else(|| {
+                if lines[0] == "NA" || lines[0] == "null" {
+                    None
+                } else {
+                    Some(lines[0].to_owned())
+                }
+            })
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        (parsed_title, &lines[1..])
+    } else {
+        (None, lines.as_slice())
+    };
+
+    if !(1..=2).contains(&url_lines.len()) {
+        return Err("yt-dlp did not return playable YouTube video and audio streams.".to_string());
+    }
+
+    Ok((
+        validate_resolved_stream_url(url_lines[0])?,
+        url_lines
             .get(1)
             .map(|url| validate_resolved_stream_url(url))
             .transpose()?,
-    })
+        title,
+    ))
+}
+
+fn run_yt_dlp_stream_query(
+    yt_dlp: &Path,
+    url: &Url,
+    temp_dir: Option<&Path>,
+    extractor_args: &str,
+) -> Result<std::process::Output, String> {
+    let mut command = configure_yt_dlp_command(yt_dlp);
+    command.args([
+        "--no-warnings",
+        "--no-color",
+        "--no-progress",
+        "--quiet",
+        "--skip-download",
+        "--no-playlist",
+        "--extractor-args",
+        extractor_args,
+        "--format",
+        YT_DLP_FORMAT,
+        "--print",
+        "%(title)j",
+        "--print",
+        "%(urls)s",
+    ]);
+    if let Some(directory) = temp_dir {
+        // --no-simulate must follow --print so yt-dlp writes the thumbnail while still printing.
+        command
+            .arg("--write-thumbnail")
+            .arg("--output")
+            .arg(directory.join("thumbnail.%(ext)s"))
+            .arg("--no-simulate");
+    }
+    command.arg(url.as_str());
+    run_command_with_timeout(&mut command, YT_DLP_TIMEOUT, "the bundled yt-dlp helper")
+}
+
+pub fn resolve_youtube_stream(
+    input: &str,
+    fetch_accent: bool,
+) -> Result<ResolvedYoutubeStream, String> {
+    let url = validate_youtube_url(input)?;
+    let yt_dlp = find_bundled_yt_dlp()?;
+    let temp_dir = if fetch_accent {
+        let capture_id = ARTWORK_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "tm-player-youtube-artwork-{}-{capture_id}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory)
+            .map_err(|error| format!("Could not create temporary artwork directory: {error}"))?;
+        Some(directory)
+    } else {
+        None
+    };
+
+    let result = (|| {
+        // Fast path skips unused DASH/HLS manifests and translated subtitle fetches.
+        let mut output = run_yt_dlp_stream_query(
+            &yt_dlp,
+            &url,
+            temp_dir.as_deref(),
+            "youtube:skip=dash,hls,translated_subs",
+        )?;
+        // Retry without skipping DASH/HLS so live streams or manifest-only videos still play.
+        if !output.status.success() {
+            output = run_yt_dlp_stream_query(
+                &yt_dlp,
+                &url,
+                temp_dir.as_deref(),
+                "youtube:skip=translated_subs",
+            )?;
+        }
+
+        if !output.status.success() {
+            let details = String::from_utf8_lossy(&output.stderr);
+            let details = details.trim();
+            return Err(if details.is_empty() {
+                "yt-dlp could not resolve this YouTube URL.".to_string()
+            } else {
+                format!("yt-dlp could not resolve this YouTube URL: {details}")
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let (video_url, audio_url, title) = parse_yt_dlp_output(&stdout)?;
+        let accent = match &temp_dir {
+            Some(directory) => read_thumbnail_accent_from_dir(directory).ok().flatten(),
+            None => None,
+        };
+        let expires_at =
+            stream_expiry_unix_secs(&video_url, audio_url.as_deref(), current_unix_secs());
+
+        Ok(ResolvedYoutubeStream {
+            video_url,
+            audio_url,
+            title,
+            accent,
+            accent_attempted: fetch_accent,
+            expires_at,
+        })
+    })();
+
+    if let Some(directory) = temp_dir {
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    result
 }
 
 pub fn youtube_artwork_accent(input: &str) -> Result<Option<String>, String> {
@@ -310,7 +1059,8 @@ pub fn youtube_artwork_accent(input: &str) -> Result<Option<String>, String> {
 
     let result = (|| {
         let output_template = directory.join("thumbnail.%(ext)s");
-        let output = Command::new(yt_dlp)
+        let mut command = configure_yt_dlp_command(&yt_dlp);
+        command
             .args([
                 "--skip-download",
                 "--write-thumbnail",
@@ -318,12 +1068,13 @@ pub fn youtube_artwork_accent(input: &str) -> Result<Option<String>, String> {
                 "--no-color",
                 "--quiet",
                 "--no-playlist",
+                "--extractor-args",
+                "youtube:skip=dash,hls,translated_subs",
                 "--output",
             ])
             .arg(output_template)
-            .arg(url.as_str())
-            .output()
-            .map_err(|error| format!("Could not start yt-dlp for artwork: {error}"))?;
+            .arg(url.as_str());
+        let output = run_command_with_timeout(&mut command, YT_DLP_TIMEOUT, "yt-dlp for artwork")?;
 
         if !output.status.success() {
             let details = String::from_utf8_lossy(&output.stderr);
@@ -335,24 +1086,7 @@ pub fn youtube_artwork_accent(input: &str) -> Result<Option<String>, String> {
             });
         }
 
-        let mut image_path = None;
-        for entry in std::fs::read_dir(&directory)
-            .map_err(|error| format!("Could not inspect downloaded artwork: {error}"))?
-        {
-            let path = entry
-                .map_err(|error| format!("Could not inspect downloaded artwork: {error}"))?
-                .path();
-            if is_supported_image(&path) {
-                image_path = Some(path);
-                break;
-            }
-        }
-        let Some(image_path) = image_path else {
-            return Ok(None);
-        };
-        let image = load_artwork_image(&image_path)
-            .map_err(|error| format!("Could not decode downloaded artwork: {error}"))?;
-        Ok(dominant_artwork_accent(&image))
+        read_thumbnail_accent_from_dir(&directory)
     })();
 
     let cleanup = std::fs::remove_dir_all(&directory)
@@ -375,14 +1109,17 @@ fn is_supported_image(path: &Path) -> bool {
 }
 
 fn load_artwork_image(path: &Path) -> Result<DynamicImage, String> {
-    let metadata = std::fs::metadata(path)
-        .map_err(|error| format!("Could not inspect artwork image: {error}"))?;
-    if metadata.len() > MAX_ARTWORK_FILE_BYTES {
+    let file =
+        std::fs::File::open(path).map_err(|error| format!("Could not open artwork image: {error}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_ARTWORK_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read artwork image: {error}"))?;
+    if bytes.len() as u64 > MAX_ARTWORK_FILE_BYTES {
         return Err("Artwork image is larger than 10 MB.".to_string());
     }
 
-    let reader = image::ImageReader::open(path)
-        .map_err(|error| format!("Could not open artwork image: {error}"))?
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|error| format!("Could not identify artwork image format: {error}"))?;
     let (width, height) = reader
@@ -392,7 +1129,11 @@ fn load_artwork_image(path: &Path) -> Result<DynamicImage, String> {
         return Err("Artwork image dimensions exceed the supported limit.".to_string());
     }
 
-    image::open(path).map_err(|error| format!("Could not decode artwork image: {error}"))
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("Could not identify artwork image format: {error}"))?
+        .decode()
+        .map_err(|error| format!("Could not decode artwork image: {error}"))
 }
 
 fn validate_resolved_stream_url(input: &str) -> Result<String, String> {
@@ -408,14 +1149,35 @@ fn validate_youtube_url(input: &str) -> Result<Url, String> {
     let url = Url::parse(input.trim())
         .map_err(|_| "Enter a valid HTTPS YouTube video URL.".to_string())?;
     let host = url.host_str().unwrap_or_default();
-    let is_youtube_host =
-        host == "youtu.be" || host == "youtube.com" || host.ends_with(".youtube.com");
+    let is_youtube_short_host = host == "youtu.be";
+    let is_youtube_host = matches!(
+        host,
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+    );
 
     if url.scheme() != "https"
-        || !is_youtube_host
+        || (!is_youtube_short_host && !is_youtube_host)
         || !url.username().is_empty()
         || url.password().is_some()
     {
+        return Err("Enter a valid HTTPS YouTube video URL.".to_string());
+    }
+
+    let path = url.path();
+    let has_video_target = if is_youtube_short_host {
+        let segment = path.trim_matches('/');
+        !segment.is_empty() && !segment.contains('/')
+    } else if path == "/watch" {
+        url.query_pairs()
+            .any(|(key, value)| key == "v" && !value.trim().is_empty())
+    } else {
+        ["/shorts/", "/live/", "/embed/"].iter().any(|prefix| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.trim_matches('/').is_empty())
+        })
+    };
+
+    if !has_video_target {
         return Err("Enter a valid HTTPS YouTube video URL.".to_string());
     }
 
@@ -429,6 +1191,8 @@ fn find_bundled_yt_dlp() -> Result<PathBuf, String> {
         .parent()
         .ok_or_else(|| "Could not locate the TM Player application directory.".to_string())?;
     let candidates = [
+        directory.join("yt-dlp").join("yt-dlp.exe"),
+        directory.join("resources").join("yt-dlp").join("yt-dlp.exe"),
         directory.join("yt-dlp.exe"),
         directory.join("resources").join("yt-dlp.exe"),
     ];
@@ -439,17 +1203,15 @@ fn find_bundled_yt_dlp() -> Result<PathBuf, String> {
         .ok_or_else(|| "The bundled yt-dlp.exe helper is missing. Reinstall TM Player.".to_string())
 }
 
-fn escape_command_argument(value: &str) -> String {
-    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        dominant_artwork_accent, escape_command_argument, is_property_unavailable,
-        validate_youtube_url,
+        dominant_artwork_accent, is_property_unavailable, load_artwork_image, parse_yt_dlp_output,
+        store_cached_youtube_stream, stream_expiry_unix_secs, validate_youtube_url, MediaPlayer,
+        ResolvedYoutubeStream,
     };
-    use image::{DynamicImage, ImageBuffer, Rgb};
+    use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
+    use std::io::Cursor;
 
     #[test]
     fn identifies_unavailable_mpv_properties() {
@@ -462,23 +1224,64 @@ mod tests {
     }
 
     #[test]
-    fn quotes_paths_for_mpv_command_strings() {
-        assert_eq!(
-            escape_command_argument(r#"C:\Media Files\clip "final".mkv"#),
-            r#""C:\\Media Files\\clip \"final\".mkv""#
-        );
-    }
-
-    #[test]
-    fn accepts_https_youtube_watch_and_short_links() {
+    fn accepts_https_youtube_watch_shorts_and_short_links() {
         assert!(validate_youtube_url("https://www.youtube.com/watch?v=abc123").is_ok());
+        assert!(validate_youtube_url("https://m.youtube.com/watch?v=abc123&t=12s").is_ok());
+        assert!(validate_youtube_url("https://music.youtube.com/watch?v=abc123").is_ok());
+        assert!(validate_youtube_url("https://www.youtube.com/shorts/abc123").is_ok());
+        assert!(validate_youtube_url("https://www.youtube.com/live/abc123").is_ok());
         assert!(validate_youtube_url("https://youtu.be/abc123").is_ok());
     }
 
     #[test]
-    fn rejects_non_youtube_and_non_https_urls() {
+    fn rejects_non_youtube_non_https_and_non_video_urls() {
         assert!(validate_youtube_url("http://www.youtube.com/watch?v=abc123").is_err());
         assert!(validate_youtube_url("https://youtube.com.example.org/watch?v=abc123").is_err());
+        assert!(validate_youtube_url("https://user:pass@www.youtube.com/watch?v=abc123").is_err());
+        assert!(validate_youtube_url("https://www.youtube.com/results?search_query=test").is_err());
+        assert!(validate_youtube_url("https://www.youtube.com/watch").is_err());
+        assert!(validate_youtube_url("https://youtu.be/").is_err());
+        assert!(validate_youtube_url("https://evil.youtube.com/watch?v=abc123").is_err());
+    }
+
+    #[test]
+    fn decodes_artwork_by_content_even_when_extension_mismatches() {
+        let image = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb([200, 30, 40])));
+        let mut encoded = Cursor::new(Vec::new());
+        image.write_to(&mut encoded, ImageFormat::Png).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "tm-player-test-mismatch-{}.webp",
+            std::process::id()
+        ));
+        std::fs::write(&path, encoded.into_inner()).unwrap();
+
+        let decoded = load_artwork_image(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(decoded.is_ok());
+    }
+
+    #[test]
+    fn load_file_node_command_and_event_drain_work_with_libmpv() {
+        let mpv = libmpv::Mpv::with_initializer(|init| {
+            init.set_property("vo", "null")?;
+            init.set_property("ao", "null")?;
+            Ok(())
+        })
+        .expect("headless mpv initializes");
+        let mut player = MediaPlayer {
+            mpv,
+            expected_entry_id: None,
+            ended: false,
+            last_error: None,
+        };
+        let entry_id = player
+            .load_file(
+                "file:///nonexistent-${test}.mkv",
+                Some("file:///nonexistent,audio.m4a"),
+            )
+            .expect("loadfile node command succeeds");
+        assert!(entry_id.is_some());
+        player.drain_events();
     }
 
     #[test]
@@ -497,6 +1300,72 @@ mod tests {
         let blue = u8::from_str_radix(&accent[5..7], 16).unwrap();
         assert!(red > green.saturating_mul(2));
         assert!(red > blue.saturating_mul(2));
+    }
+
+    #[test]
+    fn parses_yt_dlp_print_output_with_unicode_and_combined_streams() {
+        let output = "\"তোমার ছায়ায়\\nOfficial\"\nhttps://example.com/video.mp4\nhttps://example.com/audio.webm\n";
+        let (video_url, audio_url, title) = parse_yt_dlp_output(output).expect("valid yt-dlp output");
+        assert_eq!(video_url, "https://example.com/video.mp4");
+        assert_eq!(audio_url.as_deref(), Some("https://example.com/audio.webm"));
+        assert_eq!(title.as_deref(), Some("তোমার ছায়ায়\nOfficial"));
+
+        let single = "null\nhttps://example.com/combined.mp4\n";
+        let (video_url, audio_url, title) = parse_yt_dlp_output(single).expect("single format");
+        assert_eq!(video_url, "https://example.com/combined.mp4");
+        assert!(audio_url.is_none());
+        assert!(title.is_none());
+
+        let url_only = "https://example.com/only.mp4\n";
+        let (video_url, audio_url, title) = parse_yt_dlp_output(url_only).expect("url only");
+        assert_eq!(video_url, "https://example.com/only.mp4");
+        assert!(audio_url.is_none());
+        assert!(title.is_none());
+
+        assert!(parse_yt_dlp_output("").is_err());
+        assert!(parse_yt_dlp_output("\"Title\"\nftp://example.com/bad").is_err());
+    }
+
+    #[test]
+    fn computes_stream_expiry_and_prunes_stale_cache_entries() {
+        let now = 1_700_000_000;
+        let expiry = stream_expiry_unix_secs(
+            "https://example.com/v?expire=1700010000",
+            Some("https://example.com/a?expire=1700005000"),
+            now,
+        );
+        assert_eq!(expiry, 1_700_004_700);
+        assert_eq!(
+            stream_expiry_unix_secs("https://example.com/v", None, now),
+            now + 600
+        );
+
+        let mut cache = std::collections::HashMap::new();
+        cache.insert(
+            "expired".to_string(),
+            ResolvedYoutubeStream {
+                video_url: "https://example.com/old".to_string(),
+                audio_url: None,
+                title: None,
+                accent: None,
+                accent_attempted: false,
+                expires_at: 1,
+            },
+        );
+        store_cached_youtube_stream(
+            &mut cache,
+            "fresh".to_string(),
+            ResolvedYoutubeStream {
+                video_url: "https://example.com/new".to_string(),
+                audio_url: None,
+                title: Some("Fresh".to_string()),
+                accent: None,
+                accent_attempted: false,
+                expires_at: u64::MAX,
+            },
+        );
+        assert!(!cache.contains_key("expired"));
+        assert!(cache.contains_key("fresh"));
     }
 
     #[test]
