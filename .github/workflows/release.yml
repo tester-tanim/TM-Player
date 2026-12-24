@@ -64,6 +64,8 @@ jobs:
       - name: Build frontend and run Rust tests
         shell: pwsh
         run: |
+          # The libmpv unit tests need libmpv-2.dll to be findable at runtime.
+          $env:PATH = "$((Resolve-Path mpv-dev).Path);$env:PATH"
           npm run build
           cargo test --locked --manifest-path src-tauri/Cargo.toml
 
