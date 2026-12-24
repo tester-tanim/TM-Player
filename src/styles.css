@@ -1636,3 +1636,35 @@ kbd {
   font-size: 11px;
 }
 .mini-bar span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- Side panels (video, subtitles, chapters) ---------- */
+.side-panel-body { flex: 1; overflow: auto; padding: 12px 14px; }
+.slider-row {
+  display: grid;
+  grid-template-columns: 74px 1fr 38px;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  font-size: 11px;
+}
+.slider-row input[type="range"] { accent-color: var(--accent); cursor: pointer; }
+.slider-row output { color: var(--muted); font-size: 10px; text-align: right; font-variant-numeric: tabular-nums; }
+.panel-label { margin: 14px 0 6px; color: var(--muted); font-size: 9px; font-weight: 650; letter-spacing: .08em; text-transform: uppercase; }
+.panel-note { margin: 14px 0 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.chip-row.flush { padding: 0; }
+.queue-list.flush { padding: 0; }
+.color-dot { width: 24px; height: 24px; border: 2px solid transparent; border-radius: 50%; cursor: pointer; box-shadow: 0 0 0 1px var(--panel-border); }
+.color-dot.selected { border-color: var(--accent-highlight); }
+.chapter-time { margin-left: auto; color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.chapter-tick {
+  position: absolute;
+  top: 50%;
+  width: 2px;
+  height: 8px;
+  background: rgba(255,255,255,.55);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 1;
+}
+.seek-tooltip small { color: var(--muted); font-size: 10px; }
+.queue-header-actions .about-secondary-button { margin-right: 4px; }

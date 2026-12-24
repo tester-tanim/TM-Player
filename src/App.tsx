@@ -42,6 +42,15 @@ type PlaybackState = {
 
 type DockPopover = "speed" | "tracks" | "tools" | null;
 type AbLoop = { a: number | null; b: number | null };
+type SidePanel = "video" | "subs" | "chapters" | null;
+type Chapter = { time: number; title: string };
+type VideoAdjust = { brightness: number; contrast: number; saturation: number; gamma: number; rotate: number; zoom: number; aspect: string };
+type SubStyle = { scale: number; pos: number; color: string };
+const DEFAULT_VIDEO: VideoAdjust = { brightness: 0, contrast: 0, saturation: 0, gamma: 0, rotate: 0, zoom: 0, aspect: "auto" };
+const DEFAULT_SUBS: SubStyle = { scale: 1, pos: 100, color: "#FFFFFF" };
+const SUB_STYLE_KEY = "tm-player-sub-style";
+const ASPECTS = ["auto", "16:9", "4:3", "21:9", "1:1"];
+const SUB_COLORS = ["#FFFFFF", "#FFE066", "#7CF5FF", "#9DFF8A", "#FF9AD5"];
 const SLEEP_OPTIONS = [15, 30, 60];
 
 const MEDIA_EXTENSIONS = [
@@ -407,6 +416,11 @@ export default function App() {
   const [updateMessage, setUpdateMessage] = useState("");
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const pendingUpdateRef = useRef<Update | null>(null);
+  const [sidePanel, setSidePanel] = useState<SidePanel>(null);
+  const [chapters, setChapters] = useState<Chapter[]>([]);
+  const [videoAdjust, setVideoAdjust] = useState<VideoAdjust>(DEFAULT_VIDEO);
+  const [subStyle, setSubStyle] = useState<SubStyle>(() => ({ ...DEFAULT_SUBS, ...readJson<Partial<SubStyle>>(SUB_STYLE_KEY, {}) }));
+  const chaptersRef = useRef<Chapter[]>([]);
   const [abLoop, setAbLoop] = useState<AbLoop>({ a: null, b: null });
   const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
   const [sleepAfterTrack, setSleepAfterTrack] = useState(false);
@@ -435,6 +449,7 @@ export default function App() {
   const repeatRef = useRef(repeat);
   const speedRef = useRef(1);
   const queueOpenRef = useRef(false);
+  const sidePanelRef = useRef<SidePanel>(null);
   const hasVisualRef = useRef(true);
   const subDelayRef = useRef(0);
   const osdTimerRef = useRef(0);
@@ -483,7 +498,9 @@ export default function App() {
   repeatRef.current = repeat;
   speedRef.current = speed;
   queueOpenRef.current = queueOpen;
+  sidePanelRef.current = sidePanel;
   abLoopRef.current = abLoop;
+  chaptersRef.current = chapters;
   sleepAfterTrackRef.current = sleepAfterTrack;
   hasVisualRef.current = hasVisual;
   subDelayRef.current = subDelay;
@@ -498,6 +515,65 @@ export default function App() {
     }, 120);
     return () => window.clearTimeout(timer);
   }, [eqGains]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    const timer = window.setTimeout(() => {
+      void invoke("set_video_adjust", { ...videoAdjust }).catch((reason: unknown) => setError(String(reason)));
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [videoAdjust]);
+
+  useEffect(() => {
+    writeJson(SUB_STYLE_KEY, subStyle);
+    if (!isTauri()) return;
+    const timer = window.setTimeout(() => {
+      void invoke("set_subtitle_style", { scale: subStyle.scale, position: subStyle.pos, color: subStyle.color })
+        .catch((reason: unknown) => setError(String(reason)));
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [subStyle]);
+
+  useEffect(() => {
+    setChapters([]);
+    if (!file || file.startsWith("https://")) return;
+    let cancelled = false;
+    let timeout = 0;
+    const fetchChapters = async (attempt: number) => {
+      try {
+        const list = await invoke<Chapter[]>("get_chapters");
+        if (cancelled) return;
+        if (list.length > 0) setChapters(list);
+        else if (attempt < 3) timeout = window.setTimeout(() => void fetchChapters(attempt + 1), 800);
+      } catch {
+        if (!cancelled && attempt < 3) timeout = window.setTimeout(() => void fetchChapters(attempt + 1), 800);
+      }
+    };
+    timeout = window.setTimeout(() => void fetchChapters(0), 600);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [file]);
+
+  function jumpChapter(direction: 1 | -1) {
+    const list = chaptersRef.current;
+    if (list.length === 0) return false;
+    const now = positionRef.current;
+    const target =
+      direction > 0
+        ? list.find((chapter) => chapter.time > now + 0.5)
+        : [...list].reverse().find((chapter) => chapter.time < now - 2);
+    void seekTo(target ? target.time : direction > 0 ? now : 0);
+    if (target) flashOsd(target.title);
+    return true;
+  }
+
+  function openSidePanel(panel: Exclude<SidePanel, null>) {
+    setSidePanel((current) => (current === panel ? null : panel));
+    setQueueOpen(false);
+    setActivePopover(null);
+  }
 
   async function cycleAbLoop() {
     if (!fileRef.current || endedRef.current) return;
@@ -1166,6 +1242,9 @@ export default function App() {
         } else if (settingsOpen) {
           event.preventDefault();
           setSettingsOpen(false);
+        } else if (sidePanelRef.current) {
+          event.preventDefault();
+          setSidePanel(null);
         } else if (queueOpenRef.current) {
           event.preventDefault();
           setQueueOpen(false);
@@ -1201,6 +1280,7 @@ export default function App() {
       } else if (event.code === "ArrowLeft" || event.code === "ArrowRight") {
         if (!file || endedRef.current) return;
         event.preventDefault();
+        if (event.shiftKey && jumpChapter(event.code === "ArrowLeft" ? -1 : 1)) return;
         const delta = event.code === "ArrowLeft" ? -10 : 10;
         void seekTo(positionRef.current + delta);
         flashOsd(`${delta > 0 ? "+" : "−"}10s`);
@@ -1225,6 +1305,7 @@ export default function App() {
       } else if (event.key === "[") {
         if (fileRef.current) stepSpeed(-1);
       } else if (event.key.toLowerCase() === "q") {
+        setSidePanel(null);
         setQueueOpen((open) => !open);
       } else if (event.key.toLowerCase() === "s") {
         toggleShuffle();
@@ -1884,6 +1965,148 @@ export default function App() {
             {queue.length > 1 && <small>{queueIndex + 1} / {queue.length}</small>}
           </div>
         )}
+        {sidePanel && (
+          <aside className="queue-panel side-panel" aria-label="Player panel">
+            <div className="queue-header">
+              <strong>{sidePanel === "video" ? "Video" : sidePanel === "subs" ? "Subtitle style" : "Chapters"}</strong>
+              <div className="queue-header-actions">
+                {sidePanel === "video" && (
+                  <button className="about-secondary-button" onClick={() => setVideoAdjust(DEFAULT_VIDEO)}>Reset</button>
+                )}
+                {sidePanel === "subs" && (
+                  <button className="about-secondary-button" onClick={() => setSubStyle(DEFAULT_SUBS)}>Reset</button>
+                )}
+                <button className="icon-button" onClick={() => setSidePanel(null)} title="Close" aria-label="Close panel">
+                  <Icon name="close" size={14} />
+                </button>
+              </div>
+            </div>
+            <div className="side-panel-body">
+              {sidePanel === "video" && (
+                <>
+                  {(["brightness", "contrast", "saturation", "gamma"] as const).map((key) => (
+                    <label key={key} className="slider-row">
+                      <span>{key[0].toUpperCase() + key.slice(1)}</span>
+                      <input
+                        type="range"
+                        min="-100"
+                        max="100"
+                        value={videoAdjust[key]}
+                        onChange={(event) => {
+                          const value = Number(event.currentTarget.value);
+                          setVideoAdjust((current) => ({ ...current, [key]: value }));
+                        }}
+                      />
+                      <output>{videoAdjust[key]}</output>
+                    </label>
+                  ))}
+                  <label className="slider-row">
+                    <span>Zoom</span>
+                    <input
+                      type="range"
+                      min="-1"
+                      max="2"
+                      step="0.05"
+                      value={videoAdjust.zoom}
+                      onChange={(event) => {
+                        const value = Number(event.currentTarget.value);
+                        setVideoAdjust((current) => ({ ...current, zoom: value }));
+                      }}
+                    />
+                    <output>{videoAdjust.zoom.toFixed(2)}</output>
+                  </label>
+                  <div className="panel-label">Aspect ratio</div>
+                  <div className="chip-row flush">
+                    {ASPECTS.map((aspect) => (
+                      <button
+                        key={aspect}
+                        className={`eq-preset ${videoAdjust.aspect === aspect ? "selected" : ""}`}
+                        onClick={() => setVideoAdjust((current) => ({ ...current, aspect }))}
+                      >
+                        {aspect === "auto" ? "Auto" : aspect}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="panel-label">Rotate</div>
+                  <div className="chip-row flush">
+                    {[0, 90, 180, 270].map((rotate) => (
+                      <button
+                        key={rotate}
+                        className={`eq-preset ${videoAdjust.rotate === rotate ? "selected" : ""}`}
+                        onClick={() => setVideoAdjust((current) => ({ ...current, rotate }))}
+                      >
+                        {rotate}°
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+              {sidePanel === "subs" && (
+                <>
+                  <label className="slider-row">
+                    <span>Size</span>
+                    <input
+                      type="range"
+                      min="0.5"
+                      max="2.5"
+                      step="0.05"
+                      value={subStyle.scale}
+                      onChange={(event) => {
+                        const value = Number(event.currentTarget.value);
+                        setSubStyle((current) => ({ ...current, scale: value }));
+                      }}
+                    />
+                    <output>{subStyle.scale.toFixed(2)}×</output>
+                  </label>
+                  <label className="slider-row">
+                    <span>Position</span>
+                    <input
+                      type="range"
+                      min="40"
+                      max="100"
+                      value={subStyle.pos}
+                      onChange={(event) => {
+                        const value = Number(event.currentTarget.value);
+                        setSubStyle((current) => ({ ...current, pos: value }));
+                      }}
+                    />
+                    <output>{subStyle.pos}</output>
+                  </label>
+                  <div className="panel-label">Color</div>
+                  <div className="chip-row flush">
+                    {SUB_COLORS.map((color) => (
+                      <button
+                        key={color}
+                        className={`color-dot ${subStyle.color === color ? "selected" : ""}`}
+                        style={{ background: color }}
+                        aria-label={`Subtitle color ${color}`}
+                        onClick={() => setSubStyle((current) => ({ ...current, color }))}
+                      />
+                    ))}
+                  </div>
+                  <p className="panel-note">Applies to text subtitles such as SRT. Styled ASS subtitles keep their own look.</p>
+                </>
+              )}
+              {sidePanel === "chapters" && (
+                <ol className="queue-list flush">
+                  {chapters.map((chapter, index) => {
+                    const next = chapters[index + 1]?.time ?? Infinity;
+                    const current = position >= chapter.time && position < next;
+                    return (
+                      <li key={`${chapter.time}-${index}`} className={current ? "current" : ""}>
+                        <button className="queue-item" onClick={() => void seekTo(chapter.time)}>
+                          <span className="queue-index">{index + 1}</span>
+                          <span className="queue-name">{chapter.title}</span>
+                          <small className="chapter-time">{formatTime(chapter.time)}</small>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+            </div>
+          </aside>
+        )}
         {queueOpen && (
           <aside className="queue-panel" aria-label="Play queue">
             <div className="queue-header">
@@ -2131,6 +2354,7 @@ export default function App() {
                     <div className="settings-detail-list">
                       <div className="settings-detail-row"><span>Play / pause</span><kbd>Space</kbd></div>
                       <div className="settings-detail-row"><span>Seek 10 seconds</span><kbd>← / →</kbd></div>
+                      <div className="settings-detail-row"><span>Previous / next chapter</span><kbd>Shift + ← / →</kbd></div>
                       <div className="settings-detail-row"><span>Volume</span><kbd>↑ / ↓</kbd></div>
                       <div className="settings-detail-row"><span>Mute / fullscreen</span><kbd>M / F</kbd></div>
                       <div className="settings-detail-row"><span>Next / previous</span><kbd>N / P</kbd></div>
@@ -2320,6 +2544,18 @@ export default function App() {
                 <span>Mini player</span>
                 <small>{miniMode ? "On" : "Off"}</small>
               </button>
+              <button className="dock-popover-item" onClick={() => openSidePanel("video")}>
+                <span>Video adjustments…</span>
+              </button>
+              <button className="dock-popover-item" onClick={() => openSidePanel("subs")}>
+                <span>Subtitle style…</span>
+              </button>
+              {chapters.length > 0 && (
+                <button className="dock-popover-item" onClick={() => openSidePanel("chapters")}>
+                  <span>Chapters</span>
+                  <small>{chapters.length}</small>
+                </button>
+              )}
               <div className="dock-popover-title">
                 Sleep timer{sleepEndsAt ? ` · until ${new Date(sleepEndsAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : sleepAfterTrack ? " · after this track" : ""}
               </div>
@@ -2372,8 +2608,18 @@ export default function App() {
             onPointerLeave={() => setHoverSeek(null)}
           >
             {hoverSeek && duration > 0 && !ended && (
-              <div className="seek-tooltip" style={{ left: `${hoverSeek.left}%` }}>{formatTime(hoverSeek.time)}</div>
+              <div className="seek-tooltip" style={{ left: `${hoverSeek.left}%` }}>
+                {formatTime(hoverSeek.time)}
+                {(() => {
+                  const chapter = [...chapters].reverse().find((item) => item.time <= hoverSeek.time);
+                  return chapter ? <small> · {chapter.title}</small> : null;
+                })()}
+              </div>
             )}
+            {duration > 0 && chapters.length > 1 &&
+              chapters.slice(1).map((chapter, index) => (
+                <span key={index} className="chapter-tick" style={{ left: `${(chapter.time / duration) * 100}%` }} />
+              ))}
             {abLoop.a !== null && duration > 0 && (
               <>
                 {abLoop.b !== null && (
@@ -2487,7 +2733,7 @@ export default function App() {
             </button>
             <button
               className={`icon-button ${queueOpen ? "selected" : ""}`}
-              onClick={() => setQueueOpen((open) => !open)}
+              onClick={() => { setSidePanel(null); setQueueOpen((open) => !open); }}
               title="Play queue (Q)"
               aria-label="Play queue"
               aria-pressed={queueOpen}

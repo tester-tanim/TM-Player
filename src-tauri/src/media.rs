@@ -117,6 +117,12 @@ pub struct PlaybackState {
     album: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct Chapter {
+    time: f64,
+    title: String,
+}
+
 pub struct MediaPlayer {
     mpv: Mpv,
     expected_entry_id: Option<i64>,
@@ -637,6 +643,86 @@ impl MediaPlayer {
         };
         apply(self, "ab-loop-a", a)?;
         apply(self, "ab-loop-b", b)
+    }
+
+    pub fn chapters(&self) -> Vec<Chapter> {
+        let count: i64 = self.mpv.get_property("chapter-list/count").unwrap_or(0);
+        (0..count.min(500))
+            .filter_map(|index| {
+                let time: f64 = self
+                    .mpv
+                    .get_property(&format!("chapter-list/{index}/time"))
+                    .ok()?;
+                let title: String = self
+                    .mpv
+                    .get_property(&format!("chapter-list/{index}/title"))
+                    .unwrap_or_else(|_| format!("Chapter {}", index + 1));
+                Some(Chapter { time, title })
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_video_adjust(
+        &mut self,
+        brightness: i64,
+        contrast: i64,
+        saturation: i64,
+        gamma: i64,
+        rotate: i64,
+        zoom: f64,
+        aspect: &str,
+    ) -> Result<(), String> {
+        for (name, value) in [
+            ("brightness", brightness),
+            ("contrast", contrast),
+            ("saturation", saturation),
+            ("gamma", gamma),
+        ] {
+            if !(-100..=100).contains(&value) {
+                return Err(format!("{name} must be between -100 and 100"));
+            }
+        }
+        if ![0, 90, 180, 270].contains(&rotate) {
+            return Err("Rotation must be 0, 90, 180 or 270 degrees".to_string());
+        }
+        if !zoom.is_finite() || !(-2.0..=2.0).contains(&zoom) {
+            return Err("Zoom must be between -2 and 2".to_string());
+        }
+        let aspect_value = match aspect {
+            "" | "auto" => "-1",
+            "16:9" | "4:3" | "21:9" | "1:1" | "2.35:1" => aspect,
+            _ => return Err("Unsupported aspect ratio".to_string()),
+        };
+        let map = |error: libmpv::Error| error.to_string();
+        self.mpv.set_property("brightness", brightness).map_err(map)?;
+        self.mpv.set_property("contrast", contrast).map_err(map)?;
+        self.mpv.set_property("saturation", saturation).map_err(map)?;
+        self.mpv.set_property("gamma", gamma).map_err(map)?;
+        self.mpv.set_property("video-rotate", rotate).map_err(map)?;
+        self.mpv.set_property("video-zoom", zoom).map_err(map)?;
+        self.mpv
+            .set_property("video-aspect-override", aspect_value)
+            .map_err(map)
+    }
+
+    pub fn set_subtitle_style(&mut self, scale: f64, position: i64, color: &str) -> Result<(), String> {
+        if !scale.is_finite() || !(0.3..=3.0).contains(&scale) {
+            return Err("Subtitle size must be between 0.3 and 3".to_string());
+        }
+        if !(0..=100).contains(&position) {
+            return Err("Subtitle position must be between 0 and 100".to_string());
+        }
+        let valid_color = color.len() == 7
+            && color.starts_with('#')
+            && color[1..].chars().all(|c| c.is_ascii_hexdigit());
+        if !valid_color {
+            return Err("Subtitle color must look like #RRGGBB".to_string());
+        }
+        let map = |error: libmpv::Error| error.to_string();
+        self.mpv.set_property("sub-scale", scale).map_err(map)?;
+        self.mpv.set_property("sub-pos", position).map_err(map)?;
+        self.mpv.set_property("sub-color", color).map_err(map)
     }
 
     pub fn set_muted(&mut self, muted: bool) -> Result<(), libmpv::Error> {

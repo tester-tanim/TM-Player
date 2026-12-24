@@ -3,7 +3,7 @@
 mod media;
 
 use media::{
-    current_unix_secs, resolve_youtube_stream, store_cached_youtube_stream, youtube_artwork_accent,
+    current_unix_secs, Chapter, resolve_youtube_stream, store_cached_youtube_stream, youtube_artwork_accent,
     MediaPlayer, PlaybackState, ResolvedYoutubeStream,
 };
 use serde::Serialize;
@@ -125,6 +125,9 @@ fn main() {
             set_subtitle_delay,
             set_equalizer,
             set_ab_loop,
+            get_chapters,
+            set_video_adjust,
+            set_subtitle_style,
             take_screenshot,
             set_muted,
             toggle_mute
@@ -516,6 +519,60 @@ async fn set_ab_loop(
     })
     .await
     .map_err(|error| format!("Loop update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn get_chapters(state: tauri::State<'_, AppState>) -> Result<Vec<Chapter>, String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .chapters())
+    })
+    .await
+    .map_err(|error| format!("Chapter lookup failed: {error}"))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn set_video_adjust(
+    brightness: i64,
+    contrast: i64,
+    saturation: i64,
+    gamma: i64,
+    rotate: i64,
+    zoom: f64,
+    aspect: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_video_adjust(brightness, contrast, saturation, gamma, rotate, zoom, &aspect)
+    })
+    .await
+    .map_err(|error| format!("Video adjustment failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_subtitle_style(
+    scale: f64,
+    position: i64,
+    color: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_subtitle_style(scale, position, &color)
+    })
+    .await
+    .map_err(|error| format!("Subtitle style update failed: {error}"))?
 }
 
 #[tauri::command]
