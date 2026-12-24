@@ -1506,3 +1506,37 @@ kbd {
 .sub-delay-row button:hover:not(:disabled) { border-color: var(--accent-border); background: var(--accent-soft); }
 .sub-delay-row button:disabled { opacity: .4; cursor: default; }
 .sub-delay-reset { padding: 0 7px; font-size: 9px; }
+
+/* ---------- Album art card ---------- */
+.audio-backdrop-art {
+  position: absolute;
+  inset: -30px;
+  background-size: cover;
+  background-position: center;
+  filter: blur(46px) saturate(140%);
+  opacity: .32;
+}
+.audio-card {
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 70px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  pointer-events: none;
+}
+.audio-cover {
+  width: min(240px, 34vh);
+  aspect-ratio: 1;
+  margin-bottom: 14px;
+  border-radius: 18px;
+  object-fit: cover;
+  box-shadow: 0 22px 60px rgba(0,0,0,.5), 0 0 0 1px rgba(255,255,255,.08);
+}
+.audio-card strong { max-width: min(560px, 90%); overflow: hidden; font-size: 18px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.audio-card span { color: var(--accent-highlight); font-size: 13px; }
+.audio-card small { color: var(--muted); font-size: 11px; }

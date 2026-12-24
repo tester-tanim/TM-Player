@@ -1,3 +1,4 @@
+use base64::Engine;
 use image::DynamicImage;
 use libmpv::Mpv;
 use serde::Serialize;
@@ -111,6 +112,9 @@ pub struct PlaybackState {
     has_visual: bool,
     speed: f64,
     tracks: Vec<MediaTrack>,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
 }
 
 pub struct MediaPlayer {
@@ -402,6 +406,9 @@ impl MediaPlayer {
                         has_visual: false,
                         speed,
                         tracks: Vec::new(),
+                        title: None,
+                        artist: None,
+                        album: None,
                     }));
                 }
                 return Ok(None);
@@ -427,7 +434,22 @@ impl MediaPlayer {
             has_visual,
             speed,
             tracks,
+            title: self.optional_metadata("media-title"),
+            artist: self.optional_metadata("metadata/by-key/artist"),
+            album: self.optional_metadata("metadata/by-key/album"),
         }))
+    }
+
+    fn optional_metadata(&self, property: &str) -> Option<String> {
+        self.mpv
+            .get_property::<String>(property)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    pub fn load_subtitle(&self, path: &str) -> Result<(), String> {
+        self.run_command(&["sub-add", path, "select"])
+            .map_err(|error| format!("Could not load subtitles: {error}"))
     }
 
     fn inspect_tracks(&self) -> (bool, Vec<MediaTrack>) {
@@ -663,6 +685,21 @@ impl MediaPlayer {
 
         Ok(Some(path))
     }
+}
+
+/// Reads the captured album art, downsizes it and returns it as a PNG data URL.
+pub fn read_artwork_data_url_and_cleanup(path: &Path) -> Result<String, String> {
+    let image_result = load_artwork_image(path)
+        .map_err(|error| format!("Could not read the current artwork: {error}"));
+    let _ = std::fs::remove_file(path);
+    let image = image_result?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image
+        .thumbnail(640, 640)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|error| format!("Could not encode the current artwork: {error}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+    Ok(format!("data:image/png;base64,{encoded}"))
 }
 
 pub fn read_artwork_accent_and_cleanup(path: &Path) -> Result<Option<String>, String> {

@@ -43,6 +43,8 @@ fn main() {
             open_media,
             open_youtube,
             get_adaptive_accent,
+            get_audio_artwork,
+            load_subtitle,
             toggle_playback,
             get_playback_state,
             seek,
@@ -229,6 +231,38 @@ async fn open_youtube(
     })
     .await
     .map_err(|error| format!("YouTube stream resolution failed: {error}"))?
+}
+
+#[tauri::command]
+async fn get_audio_artwork(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        let screenshot_path = {
+            let guard = player
+                .lock()
+                .map_err(|_| "media player lock failed".to_string())?;
+            guard.prepare_artwork_screenshot()?
+        };
+        match screenshot_path {
+            Some(path) => media::read_artwork_data_url_and_cleanup(&path).map(Some),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|error| format!("Artwork capture failed: {error}"))?
+}
+
+#[tauri::command]
+async fn load_subtitle(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .load_subtitle(&path)
+    })
+    .await
+    .map_err(|error| format!("Subtitle load failed: {error}"))?
 }
 
 #[tauri::command]

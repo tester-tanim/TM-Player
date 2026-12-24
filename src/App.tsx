@@ -31,6 +31,9 @@ type PlaybackState = {
   has_visual: boolean;
   speed: number;
   tracks: MediaTrack[];
+  title: string | null;
+  artist: string | null;
+  album: string | null;
 };
 
 type DockPopover = "speed" | "tracks" | null;
@@ -378,6 +381,12 @@ export default function App() {
   const [repeat, setRepeat] = useState<RepeatMode>(() => readJson<RepeatMode>(REPEAT_KEY, "off"));
   const [recents, setRecents] = useState<RecentItem[]>(() => readJson<RecentItem[]>(RECENTS_KEY, []));
   const [subDelay, setSubDelay] = useState(0);
+  const [mediaInfo, setMediaInfo] = useState<{ title: string | null; artist: string | null; album: string | null }>({
+    title: null,
+    artist: null,
+    album: null,
+  });
+  const [artwork, setArtwork] = useState<string | null>(null);
   const [eqGains, setEqGains] = useState<number[]>(() => {
     const stored = readJson<number[]>(EQ_KEY, []);
     return Array.isArray(stored) && stored.length === 10 ? stored : EQ_PRESETS[0].gains;
@@ -461,6 +470,43 @@ export default function App() {
       setError(String(reason));
     }
   }
+
+  async function loadSubtitleFile() {
+    setActivePopover(null);
+    try {
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "Subtitles", extensions: ["srt", "ass", "ssa", "vtt", "sub"] }],
+      });
+      if (typeof selected !== "string") return;
+      await invoke("load_subtitle", { path: selected });
+      flashOsd("Subtitles loaded");
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  useEffect(() => {
+    setArtwork(null);
+    setMediaInfo({ title: null, artist: null, album: null });
+    if (!file || hasVisual || file.startsWith("https://")) return;
+    let cancelled = false;
+    let timeout = 0;
+    const fetchArtwork = async (attempt: number) => {
+      try {
+        const url = await invoke<string | null>("get_audio_artwork");
+        if (cancelled) return;
+        if (url) setArtwork(url);
+      } catch {
+        if (!cancelled && attempt < 3) timeout = window.setTimeout(() => void fetchArtwork(attempt + 1), 650);
+      }
+    };
+    timeout = window.setTimeout(() => void fetchArtwork(0), 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [file, hasVisual]);
 
   async function captureScreenshot() {
     if (!fileRef.current || !hasVisualRef.current) {
@@ -830,6 +876,11 @@ export default function App() {
             setHasVisual(state.has_visual);
             setSpeed(state.speed);
             setTracks(state.tracks);
+            setMediaInfo((current) =>
+              current.title === state.title && current.artist === state.artist && current.album === state.album
+                ? current
+                : { title: state.title, artist: state.artist, album: state.album },
+            );
             if (state.error) {
               setEndedError(true);
             } else if (!state.ended) {
@@ -1432,7 +1483,19 @@ export default function App() {
           flashOsd(`Volume ${Math.round(next)}%`);
         }}
       >
-        {showAudioBackdrop && <div className="audio-backdrop" aria-hidden="true" />}
+        {showAudioBackdrop && (
+          <div className="audio-backdrop" aria-hidden="true">
+            {artwork && <div className="audio-backdrop-art" style={{ backgroundImage: `url(${artwork})` }} />}
+          </div>
+        )}
+        {showAudioBackdrop && (artwork || mediaInfo.title || mediaInfo.artist) && (
+          <div className="audio-card">
+            {artwork && <img className={`audio-cover ${paused ? "" : "spinning"}`} src={artwork} alt="" />}
+            <strong>{mediaInfo.title || title}</strong>
+            {mediaInfo.artist && <span>{mediaInfo.artist}</span>}
+            {mediaInfo.album && <small>{mediaInfo.album}</small>}
+          </div>
+        )}
         {file && !ended && !mediaLoading && (
           <div
             className="stage-hit-area"
@@ -1451,7 +1514,7 @@ export default function App() {
             aria-hidden="true"
           />
         )}
-        {audioPlaying && (
+        {audioPlaying && !artwork && (
           <div className="audio-visualizer" aria-hidden="true">
             <div className="audio-visualizer-grid">
               {Array.from({ length: 25 }, (_, index) => (
@@ -1541,7 +1604,7 @@ export default function App() {
         {file && !ended && (
           <div className={`now-playing ${showDock ? "visible" : ""}`} aria-hidden="true">
             <Icon name={hasVisual ? "video" : "music"} size={13} />
-            <span>{title}</span>
+            <span>{mediaInfo.title ? `${mediaInfo.artist ? `${mediaInfo.artist} — ` : ""}${mediaInfo.title}` : title}</span>
             {queue.length > 1 && <small>{queueIndex + 1} / {queue.length}</small>}
           </div>
         )}
@@ -1874,6 +1937,9 @@ export default function App() {
 
           {activePopover === "tracks" && (
             <div className="dock-popover tracks-popover" role="menu" aria-label="Audio and subtitle tracks">
+              <button className="dock-popover-item" onClick={() => void loadSubtitleFile()}>
+                <span>Load subtitle file…</span>
+              </button>
               {audioTracks.length > 0 && (
                 <>
                   <div className="dock-popover-title">Audio</div>
@@ -2036,7 +2102,7 @@ export default function App() {
             </button>
             <button
               className={`icon-button ${activePopover === "tracks" ? "selected" : ""}`}
-              disabled={!file || ended || !hasSelectableTracks}
+              disabled={!file || ended}
               onClick={() => setActivePopover((current) => (current === "tracks" ? null : "tracks"))}
               title="Audio and subtitle tracks"
               aria-label="Audio and subtitle tracks"
