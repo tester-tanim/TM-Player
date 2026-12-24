@@ -5,24 +5,60 @@
 Built with **Tauri 2**, **React**, **TypeScript**, and **Rust**, TM Player uses
 libmpv for playback in a lightweight desktop app.
 
+## Download
+
+Get the latest installer from the
+[Releases page](https://github.com/tester-tanim/TM-Player/releases/latest):
+
+- **`TM.Player_<version>_x64-setup.exe`**: recommended installer
+- **`TM.Player_<version>_x64_en-US.msi`**: MSI installer
+
+After the first install, TM Player updates itself (see
+[Releases and in-app updates](#releases-and-in-app-updates)). Windows SmartScreen
+may warn on first run because the installers are not Authenticode-signed.
+
 ## Highlights
 
 | | Feature | Details |
 |---|---|---|
-| ▶️ | **Video and audio** | Play local media with libmpv. Seek, skip ±10 seconds, adjust volume, mute, and use fullscreen controls. |
-| 💬 | **External subtitles** | Load and select an external subtitle file for the current media. SRT, ASS, SSA, WebVTT, SUB, and IDX are supported. |
-| 📃 | **Queue and history** | Add multiple files to a reorderable playback queue, jump between tracks, and reopen recent media. |
-| ⏩ | **Playback options** | Adjust speed from 0.5× to 2×, repeat a track or queue, and resume recent files from their saved position. |
-| 🎧 | **Audio details** | Show available title, artist, album, and embedded cover art while playing audio. |
+| ▶️ | **Video and audio** | Play local media with libmpv. Seek, skip ±10 seconds, adjust volume, mute, and use fullscreen controls. Hover the timeline to preview the time under the cursor. |
+| 📃 | **Play queue** | Open or drop several files to build a queue. Next/previous, shuffle, repeat (off, queue, or one track), auto-advance, and a queue panel to jump, remove, or add files. |
+| 🕘 | **Recents and resume** | The welcome screen lists recently played files. Local files longer than a minute resume where you stopped. |
+| ⏩ | **Playback options** | Speed from 0.5× to 2×, switch audio tracks, and pick subtitle tracks. |
+| 💬 | **Subtitles** | Choose embedded subtitle tracks, load an external SRT, ASS, SSA, VTT, or SUB file, and nudge subtitle timing in 0.1 s steps. |
+| 🎚️ | **Equalizer** | 10-band equalizer (31 Hz to 16 kHz) with Flat, Bass boost, Treble boost, Vocal, Rock, Pop, and Classical presets. Saved between sessions. |
+| 📸 | **Screenshots** | Save the current frame, with subtitles, to `Pictures\TM Player`. |
+| 🎧 | **Audio details** | Show title, artist, album, and embedded cover art while playing audio. |
 | 🌐 | **YouTube** | Open public HTTPS video and Shorts links. The bundled yt-dlp resolves streams for playback in libmpv. |
-| 🎨 | **Themes** | Choose Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Your choice is saved between sessions. |
-| 🖼️ | **Adaptive color** | Album-art Adaptive uses available cover art or a YouTube thumbnail, with a teal fallback when artwork is unavailable. |
+| 🎨 | **Themes** | Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Saved between sessions. |
+| 🔄 | **Auto-updates** | Checks GitHub Releases on startup and every 6 hours; install with one click from the in-app banner. |
 | 📴 | **Offline-friendly** | Local media playback does not require an internet connection. YouTube playback does. |
+
+On-screen messages confirm volume, seek, speed, shuffle, and repeat changes, and
+a title pill shows what is playing.
 
 The interface combines a frameless library header with a translucent playback
 HUD. Its visual direction takes high-level inspiration from
 [VLC Reborn](https://github.com/shahaayush265/vlcreborn); TM Player's UI is
 implemented independently.
+
+## Keyboard shortcuts
+
+Press `?` in the app to see this list.
+
+| Key | Action |
+|---|---|
+| `Space` | Play / pause |
+| `←` / `→` | Seek 10 seconds |
+| `↑` / `↓` or mouse wheel | Volume |
+| `M` / `F` | Mute / fullscreen |
+| `N` / `P` | Next / previous track |
+| `[` / `]` | Slower / faster |
+| `0`–`9` | Jump to 0–90% of the media |
+| `Q` | Show or hide the queue |
+| `S` / `R` | Shuffle / cycle repeat mode |
+| `C` | Save a screenshot |
+| `Z` / `X` | Subtitles 0.1 s earlier / later |
 
 ## Windows development
 
@@ -34,6 +70,11 @@ implemented independently.
 
 The repository includes the native libmpv files and yt-dlp used by the app.
 You do not need to install yt-dlp separately.
+
+`mpv-dev/libmpv-2.dll` (about 121 MB) is stored with
+[Git LFS](https://git-lfs.com), so install Git LFS (`git lfs install`) before
+cloning. Without it you get a small text stub instead of the DLL and the app
+will not run.
 
 ### Run the app
 
@@ -70,11 +111,12 @@ uses the bundled
 then plays them through libmpv. Video is selected up to 1080p when available;
 the actual quality depends on the formats offered for that video.
 
-## External subtitles
+## Subtitles
 
-Start playing media, reveal the playback controls, and choose **Load subtitles**
-to select an external subtitle file. TM Player supports SRT, ASS, SSA, WebVTT,
-SUB, and IDX files; the selected subtitle is applied to the current playback.
+Open the **tracks** button in the playback controls to pick an embedded subtitle
+track, turn subtitles off, adjust the delay, or choose **Load subtitle file…**
+to add an external SRT, ASS, SSA, VTT, or SUB file. `Z` and `X` shift timing by
+0.1 s.
 
 ## Releases and in-app updates
 
@@ -82,11 +124,15 @@ TM Player updates itself from GitHub Releases (Settings → Updates, plus a chec
 
 One-time setup: in the GitHub repo go to **Settings → Secrets and variables → Actions** and add `TAURI_SIGNING_PRIVATE_KEY` (full contents of `~/.tauri/tm-player-updater.key`, kept out of the repo) and, if the key has a password, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 
-To publish a version, push the code, then tag it:
+To publish a version, push the code, then tag it with the next version:
 
 ```powershell
-git tag -a v0.4.0 -m "TM Player 0.4.0"
-git push origin v0.4.0
+git tag -a v0.4.2 -m "TM Player 0.4.2"
+git push origin v0.4.2
 ```
 
-The `Windows release` workflow syncs the version number from the tag, builds the NSIS `.exe` and `.msi` installers, signs the updater package and publishes a GitHub Release with `latest.json` and `SHA256SUMS.txt`. Installed copies of the app then offer the update.
+The `Windows release` workflow syncs the version number from the tag, builds the
+NSIS `.exe` and `.msi` installers, signs the updater package and publishes a
+GitHub Release with `latest.json` and `SHA256SUMS.txt`. Installed copies of the
+app then offer the update. The workflow fetches the Git LFS libmpv DLL, which
+counts against GitHub's free LFS bandwidth quota (about 1 GB per month).
