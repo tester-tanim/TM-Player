@@ -6,13 +6,18 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 const PAGE: &str = include_str!("remote_page.html");
-const MAX_FAILED_PINS: u32 = 20;
+const MAX_FAILED_PINS: u32 = 10;
+const MAX_CONNECTIONS: usize = 16;
+
+/// Failed-PIN count and lockout expiry (unix seconds), tracked per client address.
+type Limiter = Mutex<HashMap<IpAddr, (u32, u64)>>;
 const LOCKOUT_SECS: u64 = 60;
 
 #[derive(Serialize, Clone)]
@@ -78,8 +83,8 @@ fn handle(
     pin: &str,
     emit: &dyn Fn(RemoteCommand),
     state_json: &Mutex<String>,
-    failed: &AtomicU32,
-    locked_until: &AtomicU64,
+    peer: IpAddr,
+    limiter: &Limiter,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buffer = [0u8; 4096];
@@ -100,9 +105,31 @@ fn handle(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if now < locked_until.load(Ordering::Relaxed) {
+    let locked_until = limiter
+        .lock()
+        .map(|map| map.get(&peer).map(|entry| entry.1).unwrap_or(0))
+        .unwrap_or(0);
+    if now < locked_until {
         respond(&mut stream, "429 Too Many Requests", "text/plain", "Too many wrong PIN attempts. Try again later.");
         return;
+    }
+
+    // Block cross-site requests from web pages: a browser-sent Origin must match this host.
+    let header = |name: &str| {
+        request.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim().eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+        })
+    };
+    if let Some(origin) = header("origin") {
+        let host = header("host").unwrap_or_default();
+        let same_origin = origin
+            .strip_prefix("http://")
+            .is_some_and(|origin_host| origin_host == host);
+        if !same_origin {
+            respond(&mut stream, "403 Forbidden", "text/plain", "Cross-origin requests are not allowed.");
+            return;
+        }
     }
 
     if path == "/" && method == "GET" {
@@ -118,14 +145,23 @@ fn handle(
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0;
     if !pin_ok {
-        if failed.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_FAILED_PINS {
-            failed.store(0, Ordering::Relaxed);
-            locked_until.store(now + LOCKOUT_SECS, Ordering::Relaxed);
+        if let Ok(mut map) = limiter.lock() {
+            if map.len() > 1024 {
+                map.clear();
+            }
+            let entry = map.entry(peer).or_insert((0, 0));
+            entry.0 += 1;
+            if entry.0 >= MAX_FAILED_PINS {
+                entry.0 = 0;
+                entry.1 = now + LOCKOUT_SECS;
+            }
         }
         respond(&mut stream, "403 Forbidden", "application/json", "{\"error\":\"bad pin\"}");
         return;
     }
-    failed.store(0, Ordering::Relaxed);
+    if let Ok(mut map) = limiter.lock() {
+        map.remove(&peer);
+    }
 
     match (method, path) {
         ("GET", "/api/state") => {
@@ -187,22 +223,28 @@ impl RemoteServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let state_json = Arc::clone(&self.state_json);
-        let failed = Arc::new(AtomicU32::new(0));
-        let locked_until = Arc::new(AtomicU64::new(0));
+        let limiter: Arc<Limiter> = Arc::new(Mutex::new(HashMap::new()));
+        let active = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((stream, peer_addr)) => {
+                        if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                            drop(stream);
+                            continue;
+                        }
+                        active.fetch_add(1, Ordering::Relaxed);
+                        let active = Arc::clone(&active);
                         let pin = pin.clone();
                         let app = app.clone();
                         let state_json = Arc::clone(&state_json);
-                        let failed = Arc::clone(&failed);
-                        let locked_until = Arc::clone(&locked_until);
+                        let limiter = Arc::clone(&limiter);
                         std::thread::spawn(move || {
                             let emit = |command: RemoteCommand| {
                                 let _ = app.emit("remote-command", command);
                             };
-                            handle(stream, &pin, &emit, &state_json, &failed, &locked_until);
+                            handle(stream, &pin, &emit, &state_json, peer_addr.ip(), &limiter);
+                            active.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -256,7 +298,7 @@ mod tests {
             let emit = |command: RemoteCommand| {
                 seen_in_thread.lock().unwrap().push((command.cmd, command.value));
             };
-            handle(stream, &pin, &emit, &state, &AtomicU32::new(0), &AtomicU64::new(0));
+            handle(stream, &pin, &emit, &state, "127.0.0.1".parse().unwrap(), &Mutex::new(HashMap::new()));
         });
         let mut client = TcpStream::connect(addr).unwrap();
         client.write_all(raw.as_bytes()).unwrap();
@@ -313,6 +355,53 @@ mod tests {
 ", "123456", "{}");
         assert!(response.starts_with("HTTP/1.1 404"));
         assert!(commands.is_empty());
+    }
+
+    #[test]
+    fn rejects_cross_origin_requests_even_with_the_right_pin() {
+        let (response, commands) = request(
+            "POST /api/cmd?pin=123456&cmd=toggle HTTP/1.1\r\nHost: 192.168.1.5:8765\r\nOrigin: http://evil.example\r\n\r\n",
+            "123456",
+            "{}",
+        );
+        assert!(response.starts_with("HTTP/1.1 403"));
+        assert!(commands.is_empty());
+        let (response, commands) = request(
+            "POST /api/cmd?pin=123456&cmd=toggle HTTP/1.1\r\nHost: 192.168.1.5:8765\r\nOrigin: http://192.168.1.5:8765\r\n\r\n",
+            "123456",
+            "{}",
+        );
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert_eq!(commands.len(), 1);
+    }
+
+    #[test]
+    fn locks_out_a_client_after_repeated_wrong_pins() {
+        let limiter: Limiter = Mutex::new(HashMap::new());
+        let peer: IpAddr = "10.0.0.9".parse().unwrap();
+        let other: IpAddr = "10.0.0.10".parse().unwrap();
+        let state = Mutex::new(String::new());
+        let noop = |_: RemoteCommand| {};
+        let attempt = |from: IpAddr, pin: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            client
+                .write_all(format!("GET /api/state?pin={pin} HTTP/1.1\r\n\r\n").as_bytes())
+                .unwrap();
+            handle(stream, "123456", &noop, &state, from, &limiter);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        };
+        for _ in 0..MAX_FAILED_PINS {
+            assert!(attempt(peer, "000000").starts_with("HTTP/1.1 403"));
+        }
+        // The attacker is locked out, even with the correct PIN...
+        assert!(attempt(peer, "123456").starts_with("HTTP/1.1 429"));
+        // ...but a different device on the network is not.
+        assert!(attempt(other, "123456").starts_with("HTTP/1.1 200"));
     }
 
     #[test]

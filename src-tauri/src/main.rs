@@ -230,6 +230,10 @@ async fn open_media(
         if latest_load_id.load(Ordering::Acquire) != load_id {
             return Ok(false);
         }
+        // Only real files: mpv would otherwise also open network URLs and special schemes.
+        if !std::path::Path::new(&path).is_file() {
+            return Err("That file could not be found.".to_string());
+        }
         guard.open(&path).map_err(|error| error.to_string())?;
         Ok(true)
     })
@@ -337,6 +341,9 @@ async fn get_audio_artwork(state: tauri::State<'_, AppState>) -> Result<Option<S
 
 #[tauri::command]
 async fn load_subtitle(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if !std::path::Path::new(&path).is_file() {
+        return Err("That subtitle file could not be found.".to_string());
+    }
     let player = Arc::clone(&state.player);
     tauri::async_runtime::spawn_blocking(move || {
         player
