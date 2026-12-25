@@ -79,6 +79,32 @@ jobs:
             throw "Configure the TAURI_SIGNING_PRIVATE_KEY repository secret before publishing a release."
           }
 
+      - name: Prepare release notes
+        id: notes
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          $lines = Get-Content CHANGELOG.md
+          $heading = "## $($env:RELEASE_TAG)"
+          $section = @()
+          $inSection = $false
+          foreach ($line in $lines) {
+            if ($line.Trim() -eq $heading) { $inSection = $true; continue }
+            if ($inSection -and $line.StartsWith("## ")) { break }
+            if ($inSection) { $section += $line }
+          }
+          $footer = @(
+            "",
+            "## Download",
+            "- **TM Player_*_x64-setup.exe**: recommended installer",
+            "- **TM Player_*_x64_en-US.msi**: MSI installer",
+            "",
+            "Already installed? TM Player updates itself from inside the app (Settings -> Updates)."
+          )
+          $body = ((($section + $footer) -join "`n").Trim())
+          "body<<NOTES_EOF`n$body`nNOTES_EOF" >> $env:GITHUB_OUTPUT
+
       - name: Build and publish signed Windows installer
         uses: tauri-apps/tauri-action@v0
         env:
@@ -88,12 +114,7 @@ jobs:
         with:
           tagName: ${{ steps.release.outputs.tag }}
           releaseName: TM Player ${{ steps.release.outputs.tag }}
-          releaseBody: |
-            ## Download
-            - **TM Player_*_x64-setup.exe** — recommended installer
-            - **TM Player_*_x64_en-US.msi** — MSI installer
-
-            Already installed? TM Player updates itself from inside the app (Settings → Updates).
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false
           generateReleaseNotes: true
