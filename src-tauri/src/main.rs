@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod media;
+mod media_session;
 mod remote;
+mod spectrum;
 
 use media::{
     current_unix_secs, Chapter, resolve_youtube_stream, store_cached_youtube_stream, youtube_artwork_accent,
@@ -16,6 +18,7 @@ use tauri::{Emitter, Manager};
 
 struct AppState {
     remote: remote::RemoteServer,
+    media_session: media_session::MediaSession,
     player: Arc<Mutex<MediaPlayer>>,
     latest_load_id: Arc<AtomicU64>,
     initial_file: Mutex<Option<String>>,
@@ -118,6 +121,9 @@ fn main() {
             get_audio_artwork,
             load_subtitle,
             toggle_playback,
+            set_paused,
+            set_night_mode,
+            update_media_session,
             get_playback_state,
             seek,
             set_volume,
@@ -128,7 +134,7 @@ fn main() {
             set_equalizer,
             set_ab_loop,
             get_chapters,
-            get_audio_level,
+            get_spectrum,
             get_lyrics,
             remote_start,
             remote_stop,
@@ -155,6 +161,7 @@ fn main() {
 
             app.manage(AppState {
                 remote: remote::RemoteServer::default(),
+                media_session: Default::default(),
                 player: Arc::new(Mutex::new(MediaPlayer::new(window_id)?)),
                 latest_load_id: Arc::new(AtomicU64::new(0)),
                 initial_file: Mutex::new(find_initial_cli_file()),
@@ -395,6 +402,43 @@ async fn toggle_playback(state: tauri::State<'_, AppState>) -> Result<(), String
 }
 
 #[tauri::command]
+async fn set_paused(paused: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_paused(paused)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Playback update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_night_mode(enabled: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_night_mode(enabled)
+    })
+    .await
+    .map_err(|error| format!("Night mode update failed: {error}"))?
+}
+
+// Not async: Windows media controls belong to the window, so they stay on the main thread.
+#[tauri::command]
+fn update_media_session(
+    now_playing: media_session::NowPlaying,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    state.media_session.update(&app, &now_playing)
+}
+
+#[tauri::command]
 async fn get_playback_state(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<PlaybackState>, String> {
@@ -592,16 +636,13 @@ async fn set_subtitle_style(
 }
 
 #[tauri::command]
-async fn get_audio_level(state: tauri::State<'_, AppState>) -> Result<Option<f64>, String> {
-    let player = Arc::clone(&state.player);
-    tauri::async_runtime::spawn_blocking(move || {
-        Ok(player
-            .lock()
-            .map_err(|_| "media player lock failed".to_string())?
-            .audio_level())
-    })
-    .await
-    .map_err(|error| format!("Level read failed: {error}"))?
+async fn get_spectrum(path: String, start: f64) -> Result<spectrum::Spectrum, String> {
+    if !std::path::Path::new(&path).is_file() || !start.is_finite() || start < 0.0 {
+        return Err("That part of the file cannot be analysed.".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || spectrum::analyse(&path, start))
+        .await
+        .map_err(|error| format!("Audio analysis failed: {error}"))?
 }
 
 #[tauri::command]

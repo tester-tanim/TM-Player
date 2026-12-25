@@ -2,6 +2,20 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.5.0
+
+### New
+- **Audio ring:** songs now play inside a rainbow ring of bars that moves with the music, with the cover art in the middle.
+- **Media keys:** play, pause, previous and next from your keyboard or headset, even while TM Player is in the background. The title shows in Windows' media controls.
+- **Volume up to 200%** for quiet videos. Very loud parts can distort above 100%.
+- **Night mode** (Tools `⋯` menu, or Settings → Audio equalizer): turns loud parts down and quiet parts up.
+
+### Changed
+- Songs with built-in cover art now show it inside the ring instead of filling the window.
+
+### Fixed
+- Phone remote: play now works after a file has finished.
+
 ## v0.4.7
 
 - New logo, used in the app and for the app icon.

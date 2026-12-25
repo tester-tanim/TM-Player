@@ -21,20 +21,22 @@ may warn on first run because the installers are not Authenticode-signed.
 
 | | Feature | Details |
 |---|---|---|
-| ▶️ | **Video and audio** | Play local media with libmpv. Seek, skip ±10 seconds, adjust volume, mute, and use fullscreen controls. Hover the timeline to preview the time under the cursor. |
+| ▶️ | **Video and audio** | Play local media with libmpv. Seek, skip ±10 seconds, adjust volume (boost up to 200% for quiet videos), mute, and use fullscreen controls. Hover the timeline to preview the time under the cursor. |
 | 📃 | **Play queue** | Open or drop several files to build a queue. Next/previous, shuffle, repeat (off, queue, or one track), auto-advance, and a queue panel to jump, remove, or add files. |
 | 📁 | **Folders and library** | Open a whole folder as a playlist, drop a folder in, or build a Library from folders you choose (searchable, filter videos/music, Play all / Shuffle). Opening a file from Explorer queues the rest of its folder. |
 | 🔖 | **Saved playlists** | Name and save the current queue, then reload it later. |
 | 🕘 | **Recents and resume** | The welcome screen lists recently played files. Local files longer than a minute resume where you stopped. |
 | ⏩ | **Playback options** | Speed from 0.5× to 2×, switch audio tracks, and pick subtitle tracks. |
 | 💬 | **Subtitles** | Choose embedded subtitle tracks, load an external SRT, ASS, SSA, VTT, or SUB file, and nudge subtitle timing in 0.1 s steps. |
+| ⌨️ | **Media keys** | Play, pause, previous and next from a keyboard or headset, even while TM Player is in the background, with the title shown in Windows' media controls. |
+| 🌙 | **Night mode** | Turns loud parts down and quiet parts up so dialogue stays clear at low volume (Tools `⋯` menu or Settings → Audio equalizer). |
 | 🎚️ | **Equalizer** | 10-band equalizer (31 Hz to 16 kHz) with Flat, Bass boost, Treble boost, Vocal, Rock, Pop, and Classical presets. Saved between sessions. |
 | 📸 | **Screenshots** | Save the current frame, with subtitles, to `Pictures\TM Player`. |
 | 🔁 | **A-B loop and sleep timer** | Loop a section with markers on the timeline. Pause after 15, 30 or 60 minutes, or at the end of the current track. |
 | 🪟 | **Mini player** | Always-on-top toggle and a compact floating mini player. |
 | 🎞️ | **Chapters** | Chapter markers on the timeline, chapter names on hover, a chapter list, and `Shift` + `←`/`→` to jump. |
 | 🎛️ | **Video and subtitle tuning** | Brightness, contrast, saturation, gamma, zoom, rotation, aspect ratio, and subtitle size, position and color. |
-| 🎶 | **Visualizer and lyrics** | The audio visualizer reacts to the real output level. Synced lyrics show from a `.lrc` file next to the song (same name). |
+| 🎶 | **Visualizer and lyrics** | Songs play inside a rainbow ring of 180 bars that follows the music's frequencies, with the cover art in the middle. Synced lyrics show from a `.lrc` file next to the song (same name). |
 | 📱 | **Phone remote** | Optional, off by default: control playback from a phone on the same Wi-Fi with a PIN (Settings → Phone remote). |
 | 🎧 | **Audio details** | Show title, artist, album, and embedded cover art while playing audio. |
 | 🌐 | **YouTube** | Open public HTTPS video and Shorts links. The bundled yt-dlp resolves streams for playback in libmpv. |

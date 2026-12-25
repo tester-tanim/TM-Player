@@ -8,6 +8,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { LogicalSize } from "@tauri-apps/api/dpi";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { RadialSpectrum } from "./RadialSpectrum";
 
 type MediaTrack = {
   id: number;
@@ -111,6 +112,9 @@ const SHUFFLE_KEY = "tm-player-shuffle";
 const REPEAT_KEY = "tm-player-repeat";
 const MAX_RECENTS = 8;
 const OSD_DURATION_MS = 1100;
+// Above 100 the sound is amplified. Keep in step with MAX_VOLUME in media.rs.
+const MAX_VOLUME = 200;
+const NIGHT_KEY = "tm-player-night-mode";
 const EQ_KEY = "tm-player-eq";
 const EQ_BANDS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 const EQ_PRESETS: { name: string; gains: number[] }[] = [
@@ -462,8 +466,7 @@ export default function App() {
   const [remote, setRemote] = useState<RemoteInfo | null>(null);
   const [remoteError, setRemoteError] = useState("");
   const remoteActiveRef = useRef(false);
-  const [audioLevel, setAudioLevel] = useState<number | null>(null);
-  const [levelTick, setLevelTick] = useState(0);
+  const [seekCount, setSeekCount] = useState(0);
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
   const [showLyrics, setShowLyrics] = useState(true);
   const [sidePanel, setSidePanel] = useState<SidePanel>(null);
@@ -491,6 +494,7 @@ export default function App() {
     const stored = readJson<number[]>(EQ_KEY, []);
     return Array.isArray(stored) && stored.length === 10 ? stored : EQ_PRESETS[0].gains;
   });
+  const [nightMode, setNightMode] = useState<boolean>(() => readJson(NIGHT_KEY, false));
   const [osd, setOsd] = useState<{ text: string; key: number } | null>(null);
   const [hoverSeek, setHoverSeek] = useState<{ left: number; time: number } | null>(null);
   const queueRef = useRef<string[]>([]);
@@ -508,6 +512,7 @@ export default function App() {
   const pendingResumeRef = useRef<number | null>(null);
   const lastResumeSaveRef = useRef(0);
   const onEndedRef = useRef<() => void>(() => {});
+  const externalControlRef = useRef<(cmd: string, value: number | null) => void>(() => {});
   const activeLoadsRef = useRef(0);
   const loadRequestRef = useRef(0);
   const controlRevisionRef = useRef(0);
@@ -568,6 +573,12 @@ export default function App() {
     }, 120);
     return () => window.clearTimeout(timer);
   }, [eqGains]);
+
+  useEffect(() => {
+    writeJson(NIGHT_KEY, nightMode);
+    if (!isTauri()) return;
+    void invoke("set_night_mode", { enabled: nightMode }).catch((reason: unknown) => setError(String(reason)));
+  }, [nightMode]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -657,16 +668,7 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     let active = true;
     void listen<{ cmd: string; value: number | null }>("remote-command", (event) => {
-      const { cmd, value } = event.payload;
-      if (cmd === "toggle") void togglePlayOrReplay();
-      else if (cmd === "next") void playNext();
-      else if (cmd === "prev") void playPrevious();
-      else if (cmd === "seek" && value !== null) void seekTo(value);
-      else if (cmd === "seekby" && value !== null) void seekTo(positionRef.current + value);
-      else if (cmd === "volume" && value !== null) void changeVolume(value);
-      else if (cmd === "mute") void toggleMute();
-      else if (cmd === "fullscreen") void toggleFullscreen();
-      else if (cmd === "shuffle") toggleShuffle();
+      externalControlRef.current(event.payload.cmd, event.payload.value);
     }).then((fn) => {
       if (active) unlisten = fn;
       else fn();
@@ -702,6 +704,43 @@ export default function App() {
     const timer = window.setInterval(push, 700);
     return () => window.clearInterval(timer);
   }, [remote]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void listen<{ cmd: string; value: number | null }>("media-key", (event) => {
+      externalControlRef.current(event.payload.cmd, event.payload.value);
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  // Keeps the Windows "now playing" card and its timeline in step with the player.
+  useEffect(() => {
+    if (!isTauri() || !file) return;
+    const isStream = file.startsWith("https://");
+    const tag = mediaInfo.title !== fileName(file) ? mediaInfo.title : null;
+    const push = () =>
+      void invoke("update_media_session", {
+        nowPlaying: {
+          title: isStream ? mediaTitle || "YouTube stream" : tag || fileStem(file),
+          artist: mediaInfo.artist ?? "",
+          album: mediaInfo.album ?? "",
+          duration,
+          position: positionRef.current,
+          playing: !paused && !ended,
+        },
+      }).catch((reason: unknown) => console.warn(reason));
+    push();
+    const timer = window.setInterval(push, 5000);
+    return () => window.clearInterval(timer);
+  }, [file, mediaTitle, mediaInfo, duration, paused, ended, seekCount]);
 
   function savePlaylist() {
     const name = playlistName.trim();
@@ -969,6 +1008,8 @@ export default function App() {
         const url = await invoke<string | null>("get_audio_artwork");
         if (cancelled) return;
         if (url) setArtwork(url);
+        // The track list may not have been ready yet.
+        else if (attempt < 3) timeout = window.setTimeout(() => void fetchArtwork(attempt + 1), 650);
       } catch {
         if (!cancelled && attempt < 3) timeout = window.setTimeout(() => void fetchArtwork(attempt + 1), 650);
       }
@@ -1074,6 +1115,20 @@ export default function App() {
     }
   }
   onEndedRef.current = handleMediaEnded;
+  // Reassigned every render so outside controls act on current state, not the first render's.
+  externalControlRef.current = (cmd, value) => {
+    if (cmd === "toggle") void togglePlayOrReplay();
+    else if (cmd === "play") void setPlaying(true);
+    else if (cmd === "pause") void setPlaying(false);
+    else if (cmd === "next") void playNext();
+    else if (cmd === "prev") void playPrevious();
+    else if (cmd === "seek" && value !== null && !endedRef.current) void seekTo(value);
+    else if (cmd === "seekby" && value !== null && !endedRef.current) void seekTo(positionRef.current + value);
+    else if (cmd === "volume" && value !== null) void changeVolume(value);
+    else if (cmd === "mute") void toggleMute();
+    else if (cmd === "fullscreen") void toggleFullscreen();
+    else if (cmd === "shuffle") toggleShuffle();
+  };
 
   function removeFromQueue(index: number) {
     const items = queueRef.current;
@@ -1491,7 +1546,7 @@ export default function App() {
         flashOsd(`${delta > 0 ? "+" : "−"}10s`);
       } else if (event.code === "ArrowUp" || event.code === "ArrowDown") {
         event.preventDefault();
-        const next = Math.max(0, Math.min(100, volumeRef.current + (event.code === "ArrowUp" ? 5 : -5)));
+        const next = Math.max(0, Math.min(MAX_VOLUME, volumeRef.current + (event.code === "ArrowUp" ? 5 : -5)));
         void changeVolume(next);
         flashOsd(`Volume ${Math.round(next)}%`);
       } else if (event.repeat) {
@@ -1852,12 +1907,35 @@ export default function App() {
     }
   }
 
+  // Media keys send "play" or "pause" rather than a toggle, so repeating one must do nothing.
+  async function setPlaying(play: boolean) {
+    if (!fileRef.current) return;
+    if (endedRef.current) {
+      if (play) await replayCurrentMedia();
+      return;
+    }
+    controlRevisionRef.current += 1;
+    pausedRef.current = !play;
+    setPaused(!play);
+    try {
+      await invoke("set_paused", { paused: !play });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  function toggleNightMode() {
+    setNightMode(!nightMode);
+    flashOsd(nightMode ? "Night mode off" : "Night mode on");
+  }
+
   async function seekTo(seconds: number) {
     const maxDuration = durationRef.current;
     const bounded = Math.max(0, Math.min(seconds, maxDuration || seconds));
     controlRevisionRef.current += 1;
     positionRef.current = bounded;
     setPosition(bounded);
+    setSeekCount((count) => count + 1);
     try {
       await invoke("seek", { seconds: bounded });
     } catch (reason) {
@@ -1866,7 +1944,7 @@ export default function App() {
   }
 
   async function changeVolume(nextVolume: number) {
-    const bounded = Math.max(0, Math.min(100, nextVolume));
+    const bounded = Math.max(0, Math.min(MAX_VOLUME, nextVolume));
     const shouldUnmute = bounded > 0 && mutedRef.current;
     controlRevisionRef.current += 1;
     volumeRef.current = bounded;
@@ -1925,32 +2003,7 @@ export default function App() {
 
   const progress = duration > 0 ? Math.min(100, (position / duration) * 100) : 0;
   const showAudioBackdrop = Boolean(file && !ended && !hasVisual && !mediaLoading);
-  const audioPlaying = Boolean(showAudioBackdrop && !paused);
 
-  useEffect(() => {
-    if (!audioPlaying) {
-      setAudioLevel(null);
-      return;
-    }
-    let cancelled = false;
-    let timer = 0;
-    const poll = async () => {
-      try {
-        const level = await invoke<number | null>("get_audio_level");
-        if (cancelled) return;
-        setAudioLevel((previous) => (level === null ? null : previous === null ? level : previous * 0.5 + level * 0.5));
-        setLevelTick((tick) => tick + 1);
-      } catch {
-        if (!cancelled) setAudioLevel(null);
-      }
-      if (!cancelled) timer = window.setTimeout(() => void poll(), 90);
-    };
-    void poll();
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [audioPlaying]);
   const audioTracks = tracks.filter((track) => track.track_type === "audio");
   const subtitleTracks = tracks.filter((track) => track.track_type === "sub");
   const hasSelectableTracks = audioTracks.length > 0 || subtitleTracks.length > 0;
@@ -2035,7 +2088,7 @@ export default function App() {
           if (event.target instanceof Element && event.target.closest(".dock-popover")) return;
           if (Math.abs(event.deltaY) < 1) return;
           revealHud();
-          const next = Math.max(0, Math.min(100, volumeRef.current + (event.deltaY < 0 ? 5 : -5)));
+          const next = Math.max(0, Math.min(MAX_VOLUME, volumeRef.current + (event.deltaY < 0 ? 5 : -5)));
           void changeVolume(next);
           flashOsd(`Volume ${Math.round(next)}%`);
         }}
@@ -2045,24 +2098,26 @@ export default function App() {
             {artwork && <div className="audio-backdrop-art" style={{ backgroundImage: `url(${artwork})` }} />}
           </div>
         )}
-        {showAudioBackdrop && (artwork || mediaInfo.title || mediaInfo.artist || (showLyrics && lyrics.length > 0)) && (
+        {showAudioBackdrop && file && (
           <div className="audio-card">
-            {artwork && <img className={`audio-cover ${paused ? "" : "spinning"}`} src={artwork} alt="" />}
-            <strong>{mediaInfo.title || title}</strong>
-            {mediaInfo.artist && <span>{mediaInfo.artist}</span>}
-            {mediaInfo.album && <small>{mediaInfo.album}</small>}
-            {showLyrics && lyrics.length > 0 && (() => {
-              let current = -1;
-              for (let i = 0; i < lyrics.length && lyrics[i].time <= position; i += 1) current = i;
-              const from = Math.max(0, current - 1);
-              return (
-                <div className="lyrics" aria-live="off">
-                  {lyrics.slice(from, from + 5).map((line, offset) => (
-                    <p key={from + offset} className={from + offset === current ? "current" : ""}>{line.text || "♪"}</p>
-                  ))}
-                </div>
-              );
-            })()}
+            <RadialSpectrum path={file} position={position} playing={!paused} speed={speed} artwork={artwork} />
+            <div className="audio-meta">
+              <strong>{mediaInfo.title || title}</strong>
+              {mediaInfo.artist && <span>{mediaInfo.artist}</span>}
+              {mediaInfo.album && <small>{mediaInfo.album}</small>}
+              {showLyrics && lyrics.length > 0 && (() => {
+                let current = -1;
+                for (let i = 0; i < lyrics.length && lyrics[i].time <= position; i += 1) current = i;
+                const from = Math.max(0, current - 1);
+                return (
+                  <div className="lyrics" aria-live="off">
+                    {lyrics.slice(from, from + 5).map((line, offset) => (
+                      <p key={from + offset} className={from + offset === current ? "current" : ""}>{line.text || "♪"}</p>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
           </div>
         )}
         {file && !ended && !mediaLoading && (
@@ -2082,35 +2137,6 @@ export default function App() {
             }}
             aria-hidden="true"
           />
-        )}
-        {audioPlaying && !artwork && !(showLyrics && lyrics.length > 0) && (
-          <div className="audio-visualizer" aria-hidden="true">
-            <div className="audio-visualizer-grid">
-              {Array.from({ length: 25 }, (_, index) => (
-                <span
-                  key={index}
-                  className="audio-visualizer-tile"
-                  style={
-                    {
-                      "--tile-index": index,
-                      ...(audioLevel !== null
-                        ? (() => {
-                            const column = index % 5;
-                            const row = Math.floor(index / 5);
-                            const columnLevel = Math.min(
-                              1,
-                              audioLevel * 1.7 * (0.62 + 0.38 * Math.abs(Math.sin(column * 1.7 + levelTick * 0.35))),
-                            );
-                            const lit = columnLevel > (4 - row) / 5;
-                            return { animation: "none", opacity: lit ? 0.95 : 0.12, transform: `scale(${lit ? 0.9 : 0.6})` };
-                          })()
-                        : {}),
-                    } as CSSProperties
-                  }
-                />
-              ))}
-            </div>
-          </div>
         )}
         {!file && !mediaLoading && (
           <div className="welcome">
@@ -2734,6 +2760,15 @@ export default function App() {
                   <section aria-labelledby="audio-heading">
                     <h2 id="audio-heading">Audio equalizer</h2>
                     <p className="settings-description">Shape the sound with a 10-band equalizer. Changes apply instantly.</p>
+                    <div className="about-diagnostic-row">
+                      <div>
+                        <strong>Night mode</strong>
+                        <p>Turns loud parts down and quiet parts up, so dialogue stays clear at low volume.</p>
+                      </div>
+                      <button className="about-secondary-button" aria-pressed={nightMode} onClick={toggleNightMode}>
+                        {nightMode ? "Turn off" : "Turn on"}
+                      </button>
+                    </div>
                     <div className="eq-presets" role="group" aria-label="Equalizer presets">
                       {EQ_PRESETS.map((preset) => (
                         <button
@@ -2814,7 +2849,7 @@ export default function App() {
                       <div className="settings-detail-row"><span>Play / pause</span><kbd>Space</kbd></div>
                       <div className="settings-detail-row"><span>Seek 10 seconds</span><kbd>← / →</kbd></div>
                       <div className="settings-detail-row"><span>Previous / next chapter</span><kbd>Shift + ← / →</kbd></div>
-                      <div className="settings-detail-row"><span>Volume</span><kbd>↑ / ↓</kbd></div>
+                      <div className="settings-detail-row"><span>Volume (up to 200%)</span><kbd>↑ / ↓</kbd></div>
                       <div className="settings-detail-row"><span>Mute / fullscreen</span><kbd>M / F</kbd></div>
                       <div className="settings-detail-row"><span>Next / previous</span><kbd>N / P</kbd></div>
                       <div className="settings-detail-row"><span>Speed down / up</span><kbd>[ / ]</kbd></div>
@@ -2824,6 +2859,7 @@ export default function App() {
                       <div className="settings-detail-row"><span>A-B loop (set A, set B, clear)</span><kbd>L</kbd></div>
                       <div className="settings-detail-row"><span>Screenshot</span><kbd>C</kbd></div>
                       <div className="settings-detail-row"><span>Subtitle delay −/+ 0.1s</span><kbd>Z / X</kbd></div>
+                      <div className="settings-detail-row"><span>Play, pause, previous, next</span><kbd>Media keys</kbd></div>
                       <div className="settings-detail-row"><span>This list</span><kbd>?</kbd></div>
                     </div>
                   </section>
@@ -3003,6 +3039,10 @@ export default function App() {
                 <span>Mini player</span>
                 <small>{miniMode ? "On" : "Off"}</small>
               </button>
+              <button className="dock-popover-item" onClick={toggleNightMode}>
+                <span>Night mode</span>
+                <small>{nightMode ? "On" : "Off"}</small>
+              </button>
               <button className="dock-popover-item" onClick={() => openSidePanel("video")}>
                 <span>Video adjustments…</span>
               </button>
@@ -3150,11 +3190,12 @@ export default function App() {
               <Icon name={muted || volume === 0 ? "mute" : "volume"} size={15} />
             </button>
             <input
-              className="volume-slider"
+              className={`volume-slider ${!muted && volume > 100 ? "boosted" : ""}`}
               aria-label="Volume"
+              title={`Volume ${Math.round(muted ? 0 : volume)}%${!muted && volume > 100 ? " (boost)" : ""}`}
               type="range"
               min="0"
-              max="100"
+              max={MAX_VOLUME}
               value={muted ? 0 : volume}
               onChange={(event) => void changeVolume(Number(event.currentTarget.value))}
             />
@@ -3188,7 +3229,7 @@ export default function App() {
               <Icon name="camera" size={15} />
             </button>
             <button
-              className={`icon-button ${activePopover === "tools" || abLoop.a !== null || sleepEndsAt || sleepAfterTrack || alwaysOnTop ? "selected" : ""}`}
+              className={`icon-button ${activePopover === "tools" || abLoop.a !== null || sleepEndsAt || sleepAfterTrack || alwaysOnTop || nightMode ? "selected" : ""}`}
               onClick={() => setActivePopover((current) => (current === "tools" ? null : "tools"))}
               title="More tools"
               aria-label="More tools"

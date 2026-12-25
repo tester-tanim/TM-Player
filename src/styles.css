@@ -370,9 +370,8 @@ button { font: inherit; }
   position: absolute;
   z-index: 0;
   inset: 0;
-  background:
-    radial-gradient(ellipse at 50% 50%, var(--accent-glow), transparent 48%),
-    var(--stage-background);
+  overflow: hidden;
+  background: #021f20;
 }
 .stage-hit-area {
   position: absolute;
@@ -400,37 +399,6 @@ button { font: inherit; }
 .drop-overlay span {
   color: var(--muted);
   font-size: 11px;
-}
-
-.audio-visualizer {
-  position: absolute;
-  z-index: 1;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  pointer-events: none;
-}
-.audio-visualizer-grid {
-  width: min(164px, 38vw);
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 9px;
-  transform: rotate(-8deg);
-}
-.audio-visualizer-tile {
-  aspect-ratio: 1;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--accent) 56%, transparent);
-  box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 32%, transparent);
-  opacity: .2;
-  animation: audio-tile-pulse 1.15s ease-in-out infinite alternate;
-  animation-delay: calc(var(--tile-index) * -70ms);
-}
-.audio-visualizer-tile:nth-child(3n + 1) {
-  background: color-mix(in srgb, var(--accent-highlight) 62%, transparent);
-}
-@keyframes audio-tile-pulse {
-  to { opacity: .95; transform: scale(.64); }
 }
 
 .welcome {
@@ -747,7 +715,12 @@ button { font: inherit; }
   transition: opacity .16s ease;
   background: linear-gradient(to right, var(--accent) 0%, var(--accent) var(--progress), var(--timeline-track) var(--progress), var(--timeline-track) 100%);
 }
-.volume-slider { width: 65px; height: 3px; }
+.volume-slider { width: 80px; height: 3px; }
+/* Tick at 100%: everything to the right of it is boost. */
+.volume-slider {
+  background: linear-gradient(90deg, transparent calc(50% - 1px), var(--muted) calc(50% - 1px), var(--muted) calc(50% + 1px), transparent calc(50% + 1px)), var(--timeline-track);
+}
+.volume-slider.boosted::-webkit-slider-thumb { background: #ffb020; }
 .seek-slider::-webkit-slider-thumb, .volume-slider::-webkit-slider-thumb {
   width: 12px;
   height: 12px;
@@ -1423,7 +1396,7 @@ kbd {
   .now-playing { max-width: calc(100% - 36px); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .welcome-orbs span, .welcome-mark, .eq i, .audio-visualizer-tile { animation: none; }
+  .welcome-orbs span, .welcome-mark, .eq i { animation: none; }
 }
 
 /* ---------- Equalizer + subtitle delay ---------- */
@@ -1484,31 +1457,44 @@ kbd {
   background-size: cover;
   background-position: center;
   filter: blur(46px) saturate(140%);
-  opacity: .32;
+  opacity: .16;
 }
+/* The audio screen keeps its dark stage in every theme, so it sets its own text colours. */
 .audio-card {
+  --muted: #9bb4b5;
   position: absolute;
   z-index: 1;
-  inset: 0 0 70px;
+  inset: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
   gap: 6px;
-  padding: 24px;
+  overflow: hidden;
+  padding: 8px 24px 82px;
+  color: #eef5f5;
   text-align: center;
   pointer-events: none;
 }
-.audio-cover {
-  width: min(240px, 34vh);
-  aspect-ratio: 1;
-  margin-bottom: 14px;
-  border-radius: 18px;
-  object-fit: cover;
-  box-shadow: 0 22px 60px rgba(0,0,0,.5), 0 0 0 1px rgba(255,255,255,.08);
+/* The ring takes whatever height the text below it leaves. */
+.radial-spectrum {
+  position: relative;
+  flex: 1 1 0;
+  width: 100%;
+  min-height: 0;
+  container-type: size;
 }
-.audio-card strong { max-width: min(560px, 90%); overflow: hidden; font-size: 18px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-.audio-card span { color: var(--accent-highlight); font-size: 13px; }
+/* Soft rings centred on the spectrum, spreading past it to the edges of the stage. */
+.radial-spectrum::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -100vmax;
+  background: radial-gradient(circle, #000203 0 23cqmin, #010a0b 25cqmin 38cqmin, #020f10 41cqmin 56cqmin, #031516 60cqmin 82cqmin, #041a1b 87cqmin 108cqmin, #021f20 116cqmin);
+}
+.radial-spectrum canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.audio-meta { display: flex; flex: 0 0 auto; flex-direction: column; align-items: center; gap: 4px; width: 100%; }
+.audio-card strong { max-width: min(560px, 90vw); overflow: hidden; font-size: 18px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.audio-card span { color: #7fe0d6; font-size: 13px; }
 .audio-card small { color: var(--muted); font-size: 11px; }
 
 /* ---------- Updates ---------- */
@@ -1559,7 +1545,7 @@ kbd {
 }
 
 /* ---------- Tools, A-B loop, mini player ---------- */
-.tools-popover { min-width: 230px; }
+.tools-popover { min-width: 230px; max-height: min(440px, calc(100vh - 180px)); }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 8px 8px; }
 .ab-marker {
   position: absolute;
@@ -1590,7 +1576,8 @@ kbd {
 .app-shell.mini .welcome-hint,
 .app-shell.mini .recents { display: none; }
 .app-shell.mini .control-dock { width: calc(100% - 16px); bottom: 8px; padding: 0 8px; gap: 6px; }
-.app-shell.mini .audio-cover { width: min(110px, 30vh); }
+.app-shell.mini .audio-card small, .app-shell.mini .audio-card .lyrics { display: none; }
+.app-shell.mini .audio-card { gap: 2px; padding: 4px 12px 70px; }
 .app-shell.mini .audio-card strong { font-size: 13px; }
 .mini-bar {
   position: absolute;
@@ -1744,7 +1731,6 @@ kbd {
 .lyrics { display: grid; gap: 5px; max-width: min(620px, 92%); margin-top: 14px; }
 .lyrics p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.35; opacity: .55; transition: all .25s ease; }
 .lyrics p.current { color: inherit; font-size: 19px; font-weight: 650; opacity: 1; text-shadow: 0 0 22px var(--accent-shadow); }
-.audio-visualizer-tile { transition: opacity .09s linear, transform .09s linear; }
 
 /* ---------- Phone remote ---------- */
 .remote-box { display: grid; gap: 6px; margin-top: 14px; padding: 14px; border: 1px solid var(--panel-border); border-radius: 12px; }

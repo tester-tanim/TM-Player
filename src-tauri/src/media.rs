@@ -21,6 +21,11 @@ const YT_DLP_FORMAT: &str =
 const YT_STREAM_CACHE_LIMIT: usize = 32;
 const YT_STREAM_EXPIRY_MARGIN_SECS: u64 = 300;
 const YT_STREAM_DEFAULT_TTL_SECS: u64 = 600;
+/// Above 100 the sound is amplified, for quiet videos.
+const MAX_VOLUME: f64 = 200.0;
+/// Night mode: turns loud parts down and lifts quiet ones.
+const NIGHT_FILTER: &str =
+    "lavfi=[acompressor=threshold=-24dB:ratio=4:attack=20:release=300:makeup=2]";
 
 type ColorBin = (u8, u8, u8);
 type ColorAccumulator = (u32, u32, u32, u32);
@@ -129,6 +134,7 @@ pub struct MediaPlayer {
     ended: bool,
     last_error: Option<String>,
     eq_filter: String,
+    night_mode: bool,
 }
 
 #[derive(Clone)]
@@ -192,11 +198,41 @@ pub fn store_cached_youtube_stream(
     cache.insert(key, stream);
 }
 
+/// Runs an mpv command with each argument passed separately, so paths need no quoting.
+pub fn run_mpv_command(mpv: &Mpv, args: &[&str]) -> Result<(), libmpv::Error> {
+    let c_args: Vec<CString> = args
+        .iter()
+        .map(|arg| CString::new(*arg))
+        .collect::<Result<_, _>>()?;
+    let mut ptrs: Vec<*const c_char> = c_args.iter().map(|arg| arg.as_ptr()).collect();
+    ptrs.push(std::ptr::null());
+
+    let status = unsafe { mpv_command(mpv.ctx.as_ptr().cast::<c_void>(), ptrs.as_ptr()) };
+    if status < 0 {
+        Err(libmpv::Error::Raw(status))
+    } else {
+        Ok(())
+    }
+}
+
+/// Blocks until the loaded file has finished. False if that takes longer than `timeout`.
+pub fn wait_until_file_ends(mpv: &Mpv, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let event = unsafe { mpv_wait_event(mpv.ctx.as_ptr().cast::<c_void>(), 0.1) };
+        if !event.is_null() && unsafe { (*event).event_id } == MPV_EVENT_END_FILE {
+            return true;
+        }
+    }
+    false
+}
+
 impl MediaPlayer {
     pub fn new(window_id: Option<i64>) -> Result<Self, libmpv::Error> {
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("audio-display", "embedded-first")?;
             init.set_property("hwdec", "auto-safe")?;
+            init.set_property("volume-max", MAX_VOLUME)?;
             init.set_property("volume", 70.0)?;
             if let Some(window_id) = window_id {
                 init.set_property("wid", window_id)?;
@@ -209,6 +245,7 @@ impl MediaPlayer {
             ended: false,
             last_error: None,
             eq_filter: String::new(),
+            night_mode: false,
         })
     }
 
@@ -327,19 +364,7 @@ impl MediaPlayer {
     }
 
     fn run_command(&self, args: &[&str]) -> Result<(), libmpv::Error> {
-        let c_args: Vec<CString> = args
-            .iter()
-            .map(|arg| CString::new(*arg))
-            .collect::<Result<_, _>>()?;
-        let mut ptrs: Vec<*const c_char> = c_args.iter().map(|arg| arg.as_ptr()).collect();
-        ptrs.push(std::ptr::null());
-
-        let status = unsafe { mpv_command(self.mpv.ctx.as_ptr().cast::<c_void>(), ptrs.as_ptr()) };
-        if status < 0 {
-            Err(libmpv::Error::Raw(status))
-        } else {
-            Ok(())
-        }
+        run_mpv_command(&self.mpv, args)
     }
 
     fn drain_events(&mut self) {
@@ -391,6 +416,10 @@ impl MediaPlayer {
     pub fn toggle_pause(&mut self) -> Result<(), libmpv::Error> {
         let paused: bool = self.mpv.get_property("pause")?;
         self.mpv.set_property("pause", !paused)
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), libmpv::Error> {
+        self.mpv.set_property("pause", paused)
     }
 
     pub fn playback_state(&mut self) -> Result<Option<PlaybackState>, libmpv::Error> {
@@ -477,7 +506,12 @@ impl MediaPlayer {
                 .unwrap_or(false);
 
             if track_type == "video" {
-                if selected {
+                // Cover art embedded in a song arrives as a video track; it is still audio.
+                let cover_art: bool = self
+                    .mpv
+                    .get_property(&format!("track-list/{index}/albumart"))
+                    .unwrap_or(false);
+                if selected && !cover_art {
                     has_visual = true;
                 }
                 continue;
@@ -529,8 +563,8 @@ impl MediaPlayer {
     }
 
     pub fn set_volume(&mut self, volume: f64) -> Result<(), String> {
-        if !volume.is_finite() || !(0.0..=100.0).contains(&volume) {
-            return Err("Volume must be between 0 and 100".to_string());
+        if !volume.is_finite() || !(0.0..=MAX_VOLUME).contains(&volume) {
+            return Err(format!("Volume must be between 0 and {MAX_VOLUME}"));
         }
 
         self.mpv
@@ -608,35 +642,28 @@ impl MediaPlayer {
         self.apply_audio_filters()
     }
 
-    /// Applies the equalizer plus a level meter used by the audio visualizer.
+    pub fn set_night_mode(&mut self, enabled: bool) -> Result<(), String> {
+        let previous = self.night_mode;
+        self.night_mode = enabled;
+        self.apply_audio_filters()
+            .inspect_err(|_| self.night_mode = previous)
+    }
+
+    /// Applies the equalizer and night mode.
     fn apply_audio_filters(&mut self) -> Result<(), String> {
-        const LEVEL_FILTER: &str = "@viz:lavfi=[astats=metadata=1:reset=1]";
-        let with_meter = if self.eq_filter.is_empty() {
-            LEVEL_FILTER.to_string()
-        } else {
-            format!("{},{LEVEL_FILTER}", self.eq_filter)
-        };
-        if self.mpv.set_property("af", with_meter.as_str()).is_ok() {
-            return Ok(());
-        }
-        // Fall back to the equalizer alone if the meter filter is unavailable.
+        let filters = self.audio_filters();
         self.mpv
-            .set_property("af", self.eq_filter.as_str())
+            .set_property("af", filters.as_str())
             .map_err(|error| error.to_string())
     }
 
-    /// Current output loudness from 0.0 (silence) to 1.0, if the meter is active.
-    pub fn audio_level(&self) -> Option<f64> {
-        let raw: String = self
-            .mpv
-            .get_property("af-metadata/viz/lavfi.astats.Overall.RMS_level")
-            .ok()?;
-        let db = if raw.contains("inf") {
-            -90.0
-        } else {
-            raw.trim().parse::<f64>().ok()?
-        };
-        Some(((db + 60.0) / 60.0).clamp(0.0, 1.0))
+    fn audio_filters(&self) -> String {
+        let night = if self.night_mode { NIGHT_FILTER } else { "" };
+        [self.eq_filter.as_str(), night]
+            .into_iter()
+            .filter(|filter| !filter.is_empty())
+            .collect::<Vec<_>>()
+            .join(",")
     }
 
     /// Reads a synced-lyrics `.lrc` file stored next to the media file.
@@ -820,7 +847,8 @@ impl MediaPlayer {
             std::process::id()
         ));
         let path_str = path.to_string_lossy();
-        if let Err(error) = self.run_command(&["screenshot-to-file", &path_str]) {
+        // "video" leaves subtitles out; a song's .lrc lyrics would otherwise be drawn on its cover.
+        if let Err(error) = self.run_command(&["screenshot-to-file", &path_str, "video"]) {
             if let Err(cleanup_error) = std::fs::remove_file(&path) {
                 if cleanup_error.kind() != std::io::ErrorKind::NotFound {
                     return Err(format!(
@@ -1445,8 +1473,19 @@ mod tests {
         assert!(decoded.is_ok());
     }
 
-    #[test]
-    fn level_meter_reports_loudness_for_a_generated_tone() {
+    /// Polls until mpv has the answer; loading takes longer on a busy machine.
+    fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..100 {
+            if let Some(value) = read() {
+                return value;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("mpv did not report in time");
+    }
+
+    /// Output level in dBFS of a steady tone with the given peak amplitude.
+    fn tone_level(amplitude: f64, night_mode: bool) -> f64 {
         let mpv = libmpv::Mpv::with_initializer(|init| {
             init.set_property("vo", "null")?;
             init.set_property("ao", "null")?;
@@ -1459,22 +1498,105 @@ mod tests {
             ended: false,
             last_error: None,
             eq_filter: String::new(),
+            night_mode: false,
         };
-        player.set_equalizer(&[0.0; 10]).expect("filters apply");
+        player.set_night_mode(night_mode).expect("filters apply");
+        let meter = "@meter:lavfi=[astats=metadata=1:reset=1]";
+        let filters = [player.audio_filters().as_str(), meter]
+            .into_iter()
+            .filter(|filter| !filter.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        player.mpv.set_property("af", filters.as_str()).expect("meter applies");
+        let source = format!("av://lavfi:aevalsrc={amplitude}*sin(2*PI*440*t):d=5");
         player
             .mpv
-            .command("loadfile", &["av://lavfi:sine=frequency=440:duration=5"])
+            .command("loadfile", &[&source])
             .expect("loads generated tone");
-        let mut level = None;
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            level = player.audio_level();
-            if level.is_some() {
-                break;
-            }
+        // Let the compressor settle, then allow a slow machine time to report.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        wait_for(|| {
+            player
+                .mpv
+                .get_property::<String>("af-metadata/meter/lavfi.astats.Overall.RMS_level")
+                .ok()
+        })
+            .trim()
+            .parse()
+            .expect("level is a number")
+    }
+
+    #[test]
+    fn night_mode_lowers_loud_audio_and_raises_quiet_audio() {
+        let (loud, loud_night) = (tone_level(0.7, false), tone_level(0.7, true));
+        let (quiet, quiet_night) = (tone_level(0.03, false), tone_level(0.03, true));
+        println!("loud {loud:.1} -> {loud_night:.1} dB, quiet {quiet:.1} -> {quiet_night:.1} dB");
+        assert!(loud_night < loud - 3.0, "loud {loud} -> {loud_night}");
+        assert!(quiet_night > quiet + 3.0, "quiet {quiet} -> {quiet_night}");
+    }
+
+    #[test]
+    fn embedded_cover_art_does_not_make_a_song_a_video() {
+        // A minimal MP3: an ID3 tag holding a picture, then silent frames.
+        let mut picture = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(ImageBuffer::from_pixel(8, 8, Rgb([200, 30, 40])))
+            .write_to(&mut picture, ImageFormat::Png)
+            .unwrap();
+        let mut body = b"\0image/png\0\x03\0".to_vec();
+        body.extend(picture.into_inner());
+        let mut frame = b"APIC".to_vec();
+        frame.extend((body.len() as u32).to_be_bytes());
+        frame.extend([0, 0]);
+        frame.extend(body);
+        let size = frame.len() as u32;
+        let mut mp3 = b"ID3\x03\0\0".to_vec();
+        mp3.extend([21, 14, 7, 0].map(|shift| ((size >> shift) & 0x7f) as u8));
+        mp3.extend(frame);
+        for _ in 0..200 {
+            let mut silent = vec![0u8; 417];
+            silent[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0x64]);
+            mp3.extend(silent);
         }
-        let level = level.expect("meter exposes a level");
-        assert!(level > 0.2, "expected an audible level, got {level}");
+        let path = std::env::temp_dir().join(format!("tm-cover-{}.mp3", std::process::id()));
+        std::fs::write(&path, mp3).unwrap();
+
+        let mpv = libmpv::Mpv::with_initializer(|init| {
+            init.set_property("vo", "null")?;
+            init.set_property("ao", "null")?;
+            init.set_property("audio-display", "embedded-first")?;
+            Ok(())
+        })
+        .expect("headless mpv initializes");
+        let mut player = MediaPlayer {
+            mpv,
+            expected_entry_id: None,
+            ended: false,
+            last_error: None,
+            eq_filter: String::new(),
+            night_mode: false,
+        };
+        player.open(path.to_str().unwrap()).expect("opens");
+        let video_tracks = wait_for(|| player.mpv.get_property::<String>("track-list/1/type").ok());
+        let picture_shown = wait_for(|| {
+            player
+                .mpv
+                .get_property::<bool>("track-list/1/selected")
+                .ok()
+                .filter(|selected| *selected)
+        });
+        let has_visual = player.inspect_tracks().0;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(video_tracks, "video");
+        assert!(picture_shown, "mpv selects the picture, as it does in the player");
+        assert!(!has_visual);
+    }
+
+    #[test]
+    fn volume_can_be_boosted_to_200_and_no_further() {
+        let mut player = MediaPlayer::new(None).expect("mpv initializes");
+        player.set_volume(200.0).expect("boost is accepted");
+        assert_eq!(player.mpv.get_property::<f64>("volume").unwrap(), 200.0);
+        assert!(player.set_volume(201.0).is_err());
     }
 
     #[test]
@@ -1491,6 +1613,7 @@ mod tests {
             ended: false,
             last_error: None,
             eq_filter: String::new(),
+            night_mode: false,
         };
         let entry_id = player
             .load_file(
