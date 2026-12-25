@@ -1966,7 +1966,7 @@ export default function App() {
     <main className={`app-shell ${miniMode ? "mini" : ""}`}>
       <header className="topbar">
         <div className="brand-group" data-tauri-drag-region>
-          <span className="brand-mark" aria-hidden="true">TM</span>
+          <img className="brand-mark" src="/favicon.svg" alt="" draggable={false} />
           <span className="brand-name">TM Player</span>
         </div>
         <button className={`nav-tab ${libraryOpen ? "active" : ""}`} onClick={toggleLibrary}>
@@ -1978,9 +1978,6 @@ export default function App() {
           YouTube
         </button>
         <div className="breadcrumb" data-tauri-drag-region>
-          <Icon name="chevron" size={13} />
-          <span>Media</span>
-          <Icon name="chevron" size={13} />
           <strong>{file ? title : "No media selected"}</strong>
         </div>
         <div
@@ -2118,7 +2115,7 @@ export default function App() {
         {!file && !mediaLoading && (
           <div className="welcome">
             <div className="welcome-orbs" aria-hidden="true"><span /><span /><span /></div>
-            <div className="welcome-mark" aria-hidden="true">TM</div>
+            <img className="welcome-mark" src="/favicon.svg" alt="" draggable={false} />
             <p className="eyebrow">YOUR MEDIA, YOUR WAY</p>
             <h1>Ready when you are.</h1>
             <p className="welcome-subtitle">Open files or a whole folder, drop them in, or paste a YouTube link.</p>
@@ -2167,7 +2164,7 @@ export default function App() {
         )}
         {file && ended && !mediaLoading && (
           <div className="welcome media-ended">
-            <div className="welcome-mark" aria-hidden="true">TM</div>
+            <img className="welcome-mark" src="/favicon.svg" alt="" draggable={false} />
             <p className="eyebrow">{endedError ? "PLAYBACK ERROR" : "PLAYBACK FINISHED"}</p>
             <h1>{endedError ? "Couldn't play this media." : "Finished playing."}</h1>
             <p className="welcome-subtitle welcome-media-title">{title}</p>
@@ -2870,7 +2867,7 @@ export default function App() {
                   <section className="about-page" aria-labelledby="about-heading">
                     <h2 id="about-heading">About</h2>
                     <div className="about-product">
-                      <span className="about-logo" aria-hidden="true">TM</span>
+                      <img className="about-logo" src="/favicon.svg" alt="" draggable={false} />
                       <div className="about-product-info">
                         <h3>TM Player</h3>
                         <div className="about-version-row">

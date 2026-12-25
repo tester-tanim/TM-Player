@@ -151,10 +151,6 @@
   color: #252a33;
 }
 :root[data-theme="light"] .topbar { border-bottom-color: rgba(34, 43, 61, .1); }
-:root[data-theme="light"] .brand-mark {
-  border-color: rgba(34, 43, 61, .12);
-  color: #fff;
-}
 :root[data-theme="light"] .nav-tab,
 :root[data-theme="light"] .breadcrumb,
 :root[data-theme="light"] .header-action,
@@ -281,18 +277,8 @@ button { font: inherit; }
 }
 
 .brand-mark {
-  width: 21px;
-  height: 21px;
-  display: grid;
-  place-items: center;
-  border: 1px solid rgba(255,255,255,.2);
-  border-radius: 6px;
-  color: var(--accent-contrast);
-  background: linear-gradient(145deg, var(--accent-highlight), var(--accent));
-  box-shadow: 0 2px 8px var(--accent-shadow);
-  font-size: 8px;
-  font-weight: 850;
-  letter-spacing: -.08em;
+  width: 22px;
+  height: 22px;
 }
 .brand-name { color: #f0edf4; font-weight: 650; }
 
@@ -320,6 +306,7 @@ button { font: inherit; }
 
 .breadcrumb {
   min-width: 0;
+  margin-left: 10px;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -461,19 +448,10 @@ button { font: inherit; }
     var(--stage-background);
 }
 .welcome-mark {
-  width: 62px;
-  height: 62px;
-  display: grid;
-  place-items: center;
-  margin-bottom: 22px;
-  border: 1px solid rgba(255,255,255,.16);
-  border-radius: 18px;
-  color: var(--accent-contrast);
-  background: linear-gradient(145deg, var(--accent-highlight), var(--accent));
-  box-shadow: 0 10px 28px var(--accent-shadow), inset 0 1px rgba(255,255,255,.24);
-  font-size: 21px;
-  font-weight: 850;
-  letter-spacing: -.1em;
+  width: 84px;
+  height: 84px;
+  margin-bottom: 18px;
+  filter: drop-shadow(0 10px 22px rgba(35, 147, 143, .35));
 }
 .eyebrow {
   margin: 0 0 8px;
@@ -996,17 +974,9 @@ kbd {
 .about-page { min-height: 100%; display: flex; flex-direction: column; }
 .about-product { display: flex; align-items: center; gap: 10px; margin: 2px 0 18px; }
 .about-logo {
-  width: 38px;
-  height: 38px;
-  flex: 0 0 38px;
-  display: grid;
-  place-items: center;
-  border-radius: 11px;
-  color: var(--accent-contrast);
-  background: linear-gradient(145deg, var(--accent-highlight), var(--accent));
-  box-shadow: 0 5px 14px var(--accent-shadow);
-  font-size: 14px;
-  font-weight: 800;
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
 }
 .about-product-info { min-width: 0; }
 .about-product-info h3 { margin: 0 0 4px; color: inherit; font-size: 15px; font-weight: 650; }
