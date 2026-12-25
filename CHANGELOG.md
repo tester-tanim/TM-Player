@@ -2,6 +2,12 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.4.7
+
+- New logo, used in the app and for the app icon.
+- Cleaner top bar: the "Media" label next to the file name is gone.
+- If the taskbar still shows the old orange icon after updating, unpin TM Player and pin it again.
+
 ## v0.4.6
 
 - Release notes: each GitHub release and the in-app update screen now list what changed in that version.
