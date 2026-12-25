@@ -2,6 +2,11 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.4.6
+
+- Release notes: each GitHub release and the in-app update screen now list what changed in that version.
+- No changes to playback or features.
+
 ## v0.4.5
 
 ### Security
