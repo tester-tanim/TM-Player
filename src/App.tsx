@@ -2752,7 +2752,7 @@ export default function App() {
                   <span aria-hidden="true">⌕</span>
                   <input
                     type="search"
-                    placeholder="Search settings"
+                    placeholder="Search"
                     value={settingsSearch}
                     onChange={(event) => {
                       const query = event.currentTarget.value;
