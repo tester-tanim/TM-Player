@@ -2,6 +2,11 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.9.1
+
+- **Bigger Settings window:** every page now fits without scrolling.
+- **Blur is back:** the control bar, menus, queue and other panels blur what is behind them again. You notice it most in the Glassmorphism theme.
+
 ## v0.9.0
 
 - **Smaller download:** the setup.exe is about a third smaller.

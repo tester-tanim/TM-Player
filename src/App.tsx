@@ -3001,29 +3001,31 @@ export default function App() {
                   <section aria-labelledby="audio-heading">
                     <h2 id="audio-heading">Audio &amp; equalizer</h2>
                     <p className="settings-description">Choose where the sound goes and shape it. Changes apply instantly.</p>
-                    <label className="output-box">
-                      <strong>Sound output</strong>
-                      <select value={audioDevice} onChange={(event) => setAudioDevice(event.currentTarget.value)}>
-                        {audioDevices.map((device) => (
-                          <option key={device.name} value={device.name}>
-                            {device.name === "auto" ? "System default" : device.description}
-                          </option>
-                        ))}
-                        {!audioDevices.some((device) => device.name === audioDevice) && (
-                          <option value={audioDevice}>
-                            {audioDevice === "auto" ? "System default" : "Not connected (using the default)"}
-                          </option>
-                        )}
-                      </select>
-                    </label>
-                    <div className="about-diagnostic-row night-mode-row">
-                      <div>
-                        <strong>Night mode</strong>
-                        <p>Turns loud parts down and quiet parts up, so dialogue stays clear at low volume.</p>
+                    <div className="audio-cards">
+                      <label className="output-box">
+                        <strong>Sound output</strong>
+                        <select value={audioDevice} onChange={(event) => setAudioDevice(event.currentTarget.value)}>
+                          {audioDevices.map((device) => (
+                            <option key={device.name} value={device.name}>
+                              {device.name === "auto" ? "System default" : device.description}
+                            </option>
+                          ))}
+                          {!audioDevices.some((device) => device.name === audioDevice) && (
+                            <option value={audioDevice}>
+                              {audioDevice === "auto" ? "System default" : "Not connected (using the default)"}
+                            </option>
+                          )}
+                        </select>
+                      </label>
+                      <div className="about-diagnostic-row night-mode-row">
+                        <div>
+                          <strong>Night mode</strong>
+                          <p>Turns loud parts down and quiet parts up, so dialogue stays clear at low volume.</p>
+                        </div>
+                        <button className="about-secondary-button" aria-pressed={nightMode} onClick={toggleNightMode}>
+                          {nightMode ? "Turn off" : "Turn on"}
+                        </button>
                       </div>
-                      <button className="about-secondary-button" aria-pressed={nightMode} onClick={toggleNightMode}>
-                        {nightMode ? "Turn off" : "Turn on"}
-                      </button>
                     </div>
                     <div className="eq-presets" role="group" aria-label="Equalizer presets">
                       {EQ_PRESETS.map((preset) => (
@@ -3101,7 +3103,7 @@ export default function App() {
                   <section aria-labelledby="shortcuts-heading">
                     <h2 id="shortcuts-heading">Keyboard shortcuts</h2>
                     <p className="settings-description">Control playback without leaving the player.</p>
-                    <div className="settings-detail-list">
+                    <div className="settings-detail-list shortcut-list">
                       <div className="settings-detail-row"><span>Play / pause</span><kbd>Space</kbd></div>
                       <div className="settings-detail-row"><span>Seek 10 seconds</span><kbd>← / →</kbd></div>
                       <div className="settings-detail-row"><span>Previous / next chapter</span><kbd>Shift + ← / →</kbd></div>
