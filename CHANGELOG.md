@@ -2,6 +2,10 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.7.1
+
+- Settings → Audio equalizer: the Night mode button now stays on one line, and Night mode has its own box, apart from the equalizer presets.
+
 ## v0.7.0
 
 - **New audio ring:** songs now play inside a ring of dashed spikes, yellow to teal, that moves with the music. Cover art stays in the middle.

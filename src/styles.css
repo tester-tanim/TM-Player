@@ -987,6 +987,14 @@ kbd {
   gap: 18px;
   border-bottom: 1px solid var(--panel-border);
 }
+.about-diagnostic-row > .about-secondary-button { flex: none; white-space: nowrap; }
+/* Boxed, so the equalizer presets below do not read as Night mode's own options. */
+.about-diagnostic-row.night-mode-row {
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+}
 .about-copy-status { margin: 8px 0 0; color: var(--muted); font-size: 10px; }
 .about-credit {
   margin-top: auto;

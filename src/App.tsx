@@ -2814,7 +2814,7 @@ export default function App() {
                   <section aria-labelledby="audio-heading">
                     <h2 id="audio-heading">Audio equalizer</h2>
                     <p className="settings-description">Shape the sound with a 10-band equalizer. Changes apply instantly.</p>
-                    <div className="about-diagnostic-row">
+                    <div className="about-diagnostic-row night-mode-row">
                       <div>
                         <strong>Night mode</strong>
                         <p>Turns loud parts down and quiet parts up, so dialogue stays clear at low volume.</p>
