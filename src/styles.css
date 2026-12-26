@@ -371,7 +371,7 @@ button { font: inherit; }
   z-index: 0;
   inset: 0;
   overflow: hidden;
-  background: #021f20;
+  background: #000;
 }
 .stage-hit-area {
   position: absolute;
@@ -1451,14 +1451,6 @@ kbd {
 .sub-delay-reset { padding: 0 7px; font-size: 9px; }
 
 /* ---------- Album art card ---------- */
-.audio-backdrop-art {
-  position: absolute;
-  inset: -30px;
-  background-size: cover;
-  background-position: center;
-  filter: blur(46px) saturate(140%);
-  opacity: .16;
-}
 /* The audio screen keeps its dark stage in every theme, so it sets its own text colours. */
 .audio-card {
   --muted: #9bb4b5;
@@ -1483,15 +1475,18 @@ kbd {
   min-height: 0;
   container-type: size;
 }
-/* Soft rings centred on the spectrum, spreading past it to the edges of the stage. */
-.radial-spectrum::before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  inset: -100vmax;
-  background: radial-gradient(circle, #000203 0 23cqmin, #010a0b 25cqmin 38cqmin, #020f10 41cqmin 56cqmin, #031516 60cqmin 82cqmin, #041a1b 87cqmin 108cqmin, #021f20 116cqmin);
-}
 .radial-spectrum canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* Sits inside the ring, whose first dashes are at 32cqmin from the centre. */
+.ring-cover {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 52cqmin;
+  height: 52cqmin;
+  border-radius: 50%;
+  object-fit: cover;
+  transform: translate(-50%, -50%);
+}
 .audio-meta { display: flex; flex: 0 0 auto; flex-direction: column; align-items: center; gap: 4px; width: 100%; }
 .audio-card strong { max-width: min(560px, 90vw); overflow: hidden; font-size: 18px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .audio-card span { color: #7fe0d6; font-size: 13px; }

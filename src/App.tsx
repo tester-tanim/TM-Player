@@ -2145,9 +2145,7 @@ export default function App() {
         }}
       >
         {showAudioBackdrop && (
-          <div className="audio-backdrop" aria-hidden="true">
-            {artwork && <div className="audio-backdrop-art" style={{ backgroundImage: `url(${artwork})` }} />}
-          </div>
+          <div className="audio-backdrop" aria-hidden="true" />
         )}
         {showAudioBackdrop && file && (
           <div className="audio-card">

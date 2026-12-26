@@ -1,14 +1,19 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useEffect, useRef } from "react";
+import { RingSpectrum } from "./RingSpectrum";
 
-// Keep BARS and CHUNK_SECONDS in step with BANDS and CHUNK_SECONDS in spectrum.rs.
-const BARS = 180;
+// Keep BANDS, CHUNK_SECONDS and the two frequencies in step with spectrum.rs.
+const BANDS = 180;
 const CHUNK_SECONDS = 20;
 /** Start analysing the next stretch this long before the current one runs out. */
 const PREFETCH_SECONDS = 8;
 const CACHED_CHUNKS = 4;
-// Neighbouring bars take bands far apart, which gives the ring its spiky, even look.
-const BAND_FOR_BAR = Array.from({ length: BARS }, (_, bar) => (bar * 67) % BARS);
+const LOWEST_HZ = 40;
+const HIGHEST_HZ = 11000;
+
+const mel = (hz: number) => 2595 * Math.log10(1 + hz / 700);
+/** Which of the analysed bands, spaced on the mel scale, a frequency falls in. */
+const bandOf = (hz: number) => ((mel(hz) - mel(LOWEST_HZ)) / (mel(HIGHEST_HZ) - mel(LOWEST_HZ))) * BANDS;
 
 type Chunk = { fps: number; levels: Uint8Array };
 
@@ -28,7 +33,6 @@ export function RadialSpectrum({ path, position, playing, speed, artwork }: Prop
   // The player reports its position twice a second; frames in between are estimated.
   const clockRef = useRef({ position, at: performance.now() });
   const playbackRef = useRef({ playing, speed });
-  const coverRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     clockRef.current = { position, at: performance.now() };
@@ -36,29 +40,15 @@ export function RadialSpectrum({ path, position, playing, speed, artwork }: Prop
   }, [position, playing, speed]);
 
   useEffect(() => {
-    coverRef.current = null;
-    if (!artwork) return;
-    const image = new Image();
-    image.onload = () => {
-      coverRef.current = image;
-    };
-    image.src = artwork;
-    return () => {
-      image.onload = null;
-    };
-  }, [artwork]);
-
-  useEffect(() => {
     const canvas = canvasRef.current;
-    const context = canvas?.getContext("2d");
-    if (!canvas || !context) return;
+    if (!canvas) return;
 
     const chunks = new Map<number, Chunk>();
     const pending = new Set<number>();
-    const shown = new Float32Array(BARS);
     let alive = true;
-    let frameRequest = 0;
-    let previous = performance.now();
+    let frameAt = -1;
+    let chunk: Chunk | undefined;
+    let first = 0;
 
     const load = (index: number) => {
       if (!isTauri() || path.includes("://") || chunks.has(index) || pending.has(index)) return;
@@ -67,103 +57,54 @@ export function RadialSpectrum({ path, position, playing, speed, artwork }: Prop
         .then(({ fps, frames }) => ({ fps, levels: Uint8Array.from(atob(frames), (char) => char.charCodeAt(0)) }))
         // An empty chunk leaves the ring at rest instead of asking again every frame.
         .catch(() => ({ fps: 1, levels: new Uint8Array() }))
-        .then((chunk) => {
+        .then((loaded) => {
           pending.delete(index);
           if (!alive) return;
-          chunks.set(index, chunk);
+          chunks.set(index, loaded);
           while (chunks.size > CACHED_CHUNKS) chunks.delete(chunks.keys().next().value!);
         });
     };
 
-    const draw = (now: number) => {
-      const elapsed = Math.min(0.1, Math.max(0, (now - previous) / 1000));
-      previous = now;
+    // Finds the analysed moment that matches what is being heard at `now`.
+    const seek = (now: number) => {
       const { playing: isPlaying, speed: rate } = playbackRef.current;
       const sinceReport = isPlaying ? Math.min(1.5, Math.max(0, (now - clockRef.current.at) / 1000)) : 0;
       const time = Math.max(0, clockRef.current.position + sinceReport * rate);
-
       const index = Math.floor(time / CHUNK_SECONDS);
       const offset = time - index * CHUNK_SECONDS;
       load(index);
       if (offset > CHUNK_SECONDS - PREFETCH_SECONDS) load(index + 1);
-      const chunk = chunks.get(index);
-      const first = chunk ? Math.floor(offset * chunk.fps) * BARS : 0;
-      const ready = chunk !== undefined && first + BARS <= chunk.levels.length;
-
-      const scale = window.devicePixelRatio || 1;
-      const width = canvas.clientWidth;
-      const height = canvas.clientHeight;
-      if (canvas.width !== Math.round(width * scale) || canvas.height !== Math.round(height * scale)) {
-        canvas.width = Math.round(width * scale);
-        canvas.height = Math.round(height * scale);
-      }
-      context.setTransform(scale, 0, 0, scale, 0, 0);
-      context.clearRect(0, 0, width, height);
-
-      const radius = Math.min(width, height) / 2;
-      const inner = radius * 0.48;
-      const longest = radius - inner - 2;
-      context.translate(width / 2, height / 2);
-      if (longest > 0) {
-        context.lineWidth = Math.max(1.4, radius * 0.0095);
-        for (let bar = 0; bar < BARS; bar += 1) {
-          const level = ready ? (chunk.levels[first + BAND_FOR_BAR[bar]] / 255) ** 1.6 : 0;
-          // Jump up quickly, fall back gently.
-          const ease = 1 - Math.exp(-elapsed * (level > shown[bar] ? 34 : 10));
-          shown[bar] += (level - shown[bar]) * ease;
-
-          const angle = (bar / BARS) * Math.PI * 2;
-          const x = Math.cos(angle);
-          const y = Math.sin(angle);
-          const outer = inner + 3 + shown[bar] * (longest - 3);
-          // Hue follows the angle: red on the right, then yellow, green, cyan, blue, violet.
-          context.strokeStyle = `hsl(${(bar / BARS) * 360} 90% 52%)`;
-          context.beginPath();
-          context.moveTo(x * inner, y * inner);
-          context.lineTo(x * outer, y * outer);
-          context.stroke();
-        }
-
-        context.fillStyle = "#000203";
-        context.beginPath();
-        context.arc(0, 0, Math.max(0, inner - 3), 0, Math.PI * 2);
-        context.fill();
-
-        const cover = coverRef.current;
-        if (cover) {
-          const size = inner * 0.86;
-          const crop = Math.min(cover.naturalWidth, cover.naturalHeight);
-          context.save();
-          context.beginPath();
-          context.arc(0, 0, size, 0, Math.PI * 2);
-          context.clip();
-          context.drawImage(
-            cover,
-            (cover.naturalWidth - crop) / 2,
-            (cover.naturalHeight - crop) / 2,
-            crop,
-            crop,
-            -size,
-            -size,
-            size * 2,
-            size * 2,
-          );
-          context.restore();
-        }
-      }
-      frameRequest = window.requestAnimationFrame(draw);
+      chunk = chunks.get(index);
+      first = chunk ? Math.floor(offset * chunk.fps) * BANDS : 0;
     };
 
-    frameRequest = window.requestAnimationFrame(draw);
+    const ring = new RingSpectrum(canvas);
+    ring.setSource((spoke, count, seconds) => {
+      if (seconds !== frameAt) {
+        frameAt = seconds;
+        seek(seconds * 1000);
+      }
+      // Paused music leaves the ring at rest.
+      if (!playbackRef.current.playing || !chunk || first + BANDS > chunk.levels.length) return 0;
+      // Spokes are spaced evenly in pitch, from the lowest frequency to the highest.
+      const hz = (turn: number) => LOWEST_HZ * (HIGHEST_HZ / LOWEST_HZ) ** turn;
+      const from = Math.min(BANDS - 1, Math.floor(bandOf(hz(spoke / count))));
+      const to = Math.min(BANDS, Math.max(from + 1, Math.ceil(bandOf(hz((spoke + 1) / count)))));
+      let peak = 0;
+      for (let band = from; band < to; band += 1) peak = Math.max(peak, chunk.levels[first + band]);
+      return peak / 255;
+    });
+
     return () => {
       alive = false;
-      window.cancelAnimationFrame(frameRequest);
+      ring.destroy();
     };
   }, [path]);
 
   return (
     <div className="radial-spectrum" aria-hidden="true">
       <canvas ref={canvasRef} />
+      {artwork && <img className="ring-cover" src={artwork} alt="" draggable={false} />}
     </div>
   );
 }

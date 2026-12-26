@@ -36,7 +36,7 @@ may warn on first run because the installers are not Authenticode-signed.
 | 🪟 | **Mini player** | Always-on-top toggle and a compact floating mini player. |
 | 🎞️ | **Chapters** | Chapter markers on the timeline, chapter names on hover, a chapter list, and `Shift` + `←`/`→` to jump. |
 | 🎛️ | **Video and subtitle tuning** | Brightness, contrast, saturation, gamma, zoom, rotation, aspect ratio, and subtitle size, position and color. |
-| 🎶 | **Visualizer and lyrics** | Songs play inside a rainbow ring of 180 bars that follows the music's frequencies, with the cover art in the middle. Synced lyrics show from a `.lrc` file next to the song (same name). |
+| 🎶 | **Visualizer and lyrics** | Songs play inside a ring of dashed spikes that follows the music's frequencies, with the cover art in the middle. Synced lyrics show from a `.lrc` file next to the song (same name). |
 | 📱 | **Phone remote** | Optional, off by default: control playback from a phone on the same Wi-Fi with a PIN (Settings → Phone remote). |
 | 🎧 | **Audio details** | Show title, artist, album, and embedded cover art while playing audio. |
 | 🌐 | **Network stream** | Paste any link, as in VLC: video and audio files, internet radio, live streams, `.m3u` and `.pls` playlists, RTSP and RTMP, and pages from YouTube and other video sites. |

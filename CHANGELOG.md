@@ -2,6 +2,11 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.7.0
+
+- **New audio ring:** songs now play inside a ring of dashed spikes, yellow to teal, that moves with the music. Cover art stays in the middle.
+- The audio screen now has a plain black background.
+
 ## v0.6.0
 
 ### New
