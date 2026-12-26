@@ -2,6 +2,16 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.6.0
+
+### New
+- **Network stream** (the old YouTube button): paste a link and play it, as in VLC. Works with video and audio files, internet radio, live streams, YouTube and other video sites. Sites that need a login will not play.
+- **Playlists:** an `.m3u` or `.pls` link fills the queue, so Next and Previous change station or channel. Entries that do not answer are skipped.
+- Links you play show in **Recently played**, except links with a password in them.
+
+### Fixed
+- YouTube: when YouTube refuses a video's address, TM Player now asks for a new one.
+
 ## v0.5.0
 
 ### New

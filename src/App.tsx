@@ -19,11 +19,19 @@ type MediaTrack = {
   selected: boolean;
 };
 
-type YoutubeOpenResult = {
+type PlaylistEntry = { url: string; title: string | null };
+
+type StreamOpenResult = {
   opened: boolean;
   title: string | null;
   accent: string | null;
+  /** The link was a web page, so the title and accent come from yt-dlp. */
+  resolved_page: boolean;
+  /** The entries, when the link turned out to be a playlist. */
+  playlist: PlaylistEntry[];
 };
+
+type QueueInfo = { items: string[]; index: number };
 
 type PlaybackState = {
   position: number;
@@ -34,6 +42,7 @@ type PlaybackState = {
   ended: boolean;
   error: string | null;
   has_visual: boolean;
+  live: boolean;
   speed: number;
   tracks: MediaTrack[];
   title: string | null;
@@ -111,6 +120,10 @@ const RESUME_KEY = "tm-player-resume";
 const SHUFFLE_KEY = "tm-player-shuffle";
 const REPEAT_KEY = "tm-player-repeat";
 const MAX_RECENTS = 8;
+const STREAM_NAMES_KEY = "tm-player-stream-names";
+const MAX_STREAM_NAMES = 2000;
+/** Dead links to pass over in a row before giving up. */
+const MAX_STREAM_TRIES = 5;
 const OSD_DURATION_MS = 1100;
 // Above 100 the sound is amplified. Keep in step with MAX_VOLUME in media.rs.
 const MAX_VOLUME = 200;
@@ -150,6 +163,31 @@ function fileName(path: string): string {
 
 function fileStem(path: string): string {
   return fileName(path).replace(/\.[^.]+$/, "");
+}
+
+/** A network link rather than a file on this computer. */
+function isStreamUrl(path: string): boolean {
+  return /^[a-z][a-z0-9+.-]+:\/\//i.test(path);
+}
+
+/** Links with a user name or password in them are not written to disk. */
+function hasCredentials(path: string): boolean {
+  return /:\/\/[^/?#@]+@/.test(path);
+}
+
+/** A short name for a link that has none: the file it points at, or else the site. */
+function urlLabel(link: string): string {
+  try {
+    const url = new URL(link);
+    const last = url.pathname.split("/").pop() ?? "";
+    return /\.[a-z0-9]{2,5}$/i.test(last) ? decodeURIComponent(last) : url.host || link;
+  } catch {
+    return link;
+  }
+}
+
+function displayName(path: string, streamNames: Record<string, string>): string {
+  return isStreamUrl(path) ? streamNames[path] ?? urlLabel(path) : fileStem(path);
 }
 
 function isAudioPath(path: string): boolean {
@@ -264,43 +302,6 @@ function accentContrastColor(hex: string): string {
   return luminance > 0.35 ? "#0f171a" : "#ffffff";
 }
 
-function parseYoutubeUrl(raw: string): URL | null {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return null;
-  }
-
-  const host = url.hostname.toLowerCase();
-  const isShortHost = host === "youtu.be";
-  const isYoutubeHost =
-    host === "youtube.com" ||
-    host === "www.youtube.com" ||
-    host === "m.youtube.com" ||
-    host === "music.youtube.com";
-
-  if (
-    url.protocol !== "https:" ||
-    (!isShortHost && !isYoutubeHost) ||
-    url.username !== "" ||
-    url.password !== ""
-  ) {
-    return null;
-  }
-
-  const path = url.pathname;
-  const hasVideoTarget = isShortHost
-    ? path.replace(/^\/+|\/+$/g, "").length > 0 && !path.replace(/^\/+|\/+$/g, "").includes("/")
-    : path === "/watch"
-      ? Boolean(url.searchParams.get("v")?.trim())
-      : ["/shorts/", "/live/", "/embed/"].some((prefix) =>
-          path.startsWith(prefix) && path.slice(prefix.length).replace(/^\/+|\/+$/g, "").length > 0,
-        );
-
-  return hasVideoTarget ? url : null;
-}
-
 type IconName =
   | "play"
   | "pause"
@@ -407,6 +408,13 @@ function formatTime(seconds: number) {
 export default function App() {
   const [file, setFile] = useState<string | null>(null);
   const [mediaTitle, setMediaTitle] = useState<string | null>(null);
+  const [streamNames, setStreamNames] = useState<Record<string, string>>(() =>
+    readJson<Record<string, string>>(STREAM_NAMES_KEY, {}),
+  );
+  // Read by timers that outlive the render they were set up in.
+  const streamNamesRef = useRef(streamNames);
+  streamNamesRef.current = streamNames;
+  const liveRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [mediaLoading, setMediaLoading] = useState(false);
   const [position, setPosition] = useState(0);
@@ -600,7 +608,7 @@ export default function App() {
 
   useEffect(() => {
     setChapters([]);
-    if (!file || file.startsWith("https://")) return;
+    if (!file || isStreamUrl(file)) return;
     let cancelled = false;
     let timeout = 0;
     const fetchChapters = async (attempt: number) => {
@@ -635,7 +643,7 @@ export default function App() {
 
   useEffect(() => {
     setLyrics([]);
-    if (!file || file.startsWith("https://")) return;
+    if (!file || isStreamUrl(file)) return;
     let cancelled = false;
     void invoke<string | null>("get_lyrics", { path: file })
       .then((raw) => {
@@ -689,7 +697,7 @@ export default function App() {
       const info = mediaInfoRef.current;
       void invoke("remote_set_state", {
         json: JSON.stringify({
-          title: current ? info.title || (current.startsWith("https://") ? "YouTube stream" : fileStem(current)) : null,
+          title: current ? info.title || displayName(current, streamNamesRef.current) : null,
           position: positionRef.current,
           duration: durationRef.current,
           paused: pausedRef.current,
@@ -724,12 +732,14 @@ export default function App() {
   // Keeps the Windows "now playing" card and its timeline in step with the player.
   useEffect(() => {
     if (!isTauri() || !file) return;
-    const isStream = file.startsWith("https://");
+    const isStream = isStreamUrl(file);
     const tag = mediaInfo.title !== fileName(file) ? mediaInfo.title : null;
     const push = () =>
       void invoke("update_media_session", {
         nowPlaying: {
-          title: isStream ? mediaTitle || "YouTube stream" : tag || fileStem(file),
+          title: isStream
+            ? mediaTitle || mediaInfo.title || displayName(file, streamNamesRef.current)
+            : tag || fileStem(file),
           artist: mediaInfo.artist ?? "",
           album: mediaInfo.album ?? "",
           duration,
@@ -1000,7 +1010,7 @@ export default function App() {
   useEffect(() => {
     setArtwork(null);
     setMediaInfo({ title: null, artist: null, album: null });
-    if (!file || hasVisual || file.startsWith("https://")) return;
+    if (!file || hasVisual || isStreamUrl(file)) return;
     let cancelled = false;
     let timeout = 0;
     const fetchArtwork = async (attempt: number) => {
@@ -1041,7 +1051,21 @@ export default function App() {
     osdTimerRef.current = window.setTimeout(() => setOsd(null), OSD_DURATION_MS);
   }
 
+  function nameStreams(entries: PlaylistEntry[]) {
+    setStreamNames((current) => {
+      const next = { ...current };
+      for (const { url, title } of entries) {
+        if (title && !hasCredentials(url)) next[url] = title;
+      }
+      const keys = Object.keys(next);
+      for (const key of keys.slice(0, Math.max(0, keys.length - MAX_STREAM_NAMES))) delete next[key];
+      writeJson(STREAM_NAMES_KEY, next);
+      return next;
+    });
+  }
+
   function rememberRecent(path: string) {
+    if (hasCredentials(path)) return;
     setRecents((current) => {
       const next = [{ path, at: Date.now() }, ...current.filter((item) => item.path !== path)].slice(0, MAX_RECENTS);
       writeJson(RECENTS_KEY, next);
@@ -1083,18 +1107,39 @@ export default function App() {
       flashOsd("End of queue");
       return;
     }
-    await openMediaPath(queueRef.current[next], { items: queueRef.current, index: next });
+    await playFromQueue(next, 1);
   }
 
   async function playPrevious() {
     const items = queueRef.current;
-    if (positionRef.current > 3 || items.length < 2) {
+    // A live stream has no start to go back to.
+    if (!liveRef.current && (positionRef.current > 3 || items.length < 2)) {
       await seekTo(0);
       flashOsd("Restart");
       return;
     }
+    if (items.length < 2) {
+      flashOsd("Live stream");
+      return;
+    }
     const prev = queueIndexRef.current > 0 ? queueIndexRef.current - 1 : items.length - 1;
-    await openMediaPath(items[prev], { items, index: prev });
+    await playFromQueue(prev, -1);
+  }
+
+  // Plays the queue entry at `index`. Dead links are passed over, as channel lists often have some.
+  async function playFromQueue(index: number, step: 1 | -1) {
+    const items = queueRef.current;
+    for (let tries = 0; tries < MAX_STREAM_TRIES; tries += 1) {
+      const at = index + step * tries;
+      if (at < 0 || at >= items.length) return;
+      try {
+        await loadMedia(items[at], { items, index: at });
+        return;
+      } catch (reason) {
+        setError(String(reason));
+        if (!isStreamUrl(items[at])) return;
+      }
+    }
   }
 
   function handleMediaEnded() {
@@ -1111,7 +1156,7 @@ export default function App() {
     }
     const next = pickNextIndex(true);
     if (next >= 0 && queueRef.current.length > 1) {
-      void openMediaPath(queueRef.current[next], { items: queueRef.current, index: next });
+      void playFromQueue(next, 1);
     }
   }
   onEndedRef.current = handleMediaEnded;
@@ -1147,7 +1192,7 @@ export default function App() {
     try {
       const selected = await open({ multiple: true, filters: [{ name: "Media", extensions: MEDIA_EXTENSIONS }] });
       if (!Array.isArray(selected) || selected.length === 0) return;
-      if (!fileRef.current || fileRef.current.startsWith("https://")) {
+      if (!fileRef.current) {
         await openMediaPath(selected[0], { items: selected, index: 0 });
       } else {
         setQueue((current) => [...current, ...selected.filter((path) => !current.includes(path))]);
@@ -1341,7 +1386,7 @@ export default function App() {
     let cancelled = false;
     let timeout = 0;
     let lastError = "";
-    const isRemoteStream = file.startsWith("https://");
+    const isRemoteStream = isStreamUrl(file);
     const maxAttempts = isRemoteStream ? 1 : 4;
     setAdaptiveAccent("#72d6c6");
     setAdaptiveStatus("Sampling current artwork…");
@@ -1408,7 +1453,7 @@ export default function App() {
               }
             } else if (
               !state.ended &&
-              !file.startsWith("https://") &&
+              !isStreamUrl(file) &&
               state.duration &&
               state.duration > 60 &&
               state.position > 10 &&
@@ -1423,6 +1468,7 @@ export default function App() {
             setEnded(state.ended);
             endedRef.current = state.ended;
             setHasVisual(state.has_visual);
+            liveRef.current = state.live;
             setSpeed(state.speed);
             setTracks(state.tracks);
             setMediaInfo((current) =>
@@ -1621,52 +1667,106 @@ export default function App() {
     setMediaLoading(activeLoadsRef.current > 0);
   }
 
-  async function openMediaPath(selected: string, queueInfo?: { items: string[]; index: number }) {
+  function applyPageAccent(url: string, accent: string | null) {
+    accentPreloadedForRef.current = url;
+    setAdaptiveAccent(accent ?? "#72d6c6");
+    setAdaptiveStatus(
+      accent ? "Accent sampled from the current artwork." : "No colorful cover art found; using the default accent.",
+    );
+  }
+
+  // Opens a file or a network link. Throws if it cannot; false if a newer request replaced this one.
+  async function loadMedia(selected: string, queueInfo?: QueueInfo, depth = 0): Promise<boolean> {
     setError(null);
     const requestId = loadRequestRef.current + 1;
     loadRequestRef.current = requestId;
+    const isStream = isStreamUrl(selected);
+    const fetchAccent = isStream && themeRef.current === "adaptive";
+    let playlist: PlaylistEntry[] = [];
     beginMediaLoad();
     try {
-      const opened = await invoke<boolean>("open_media", { path: selected });
-      if (!opened || loadRequestRef.current !== requestId) return;
-      controlRevisionRef.current += 1;
-      if (queueInfo) {
-        setQueue(queueInfo.items);
-        setQueueIndex(queueInfo.index);
+      const stream = isStream
+        ? await invoke<StreamOpenResult>("open_stream", { url: selected, fetchAccent, bypassCache: false })
+        : null;
+      const opened = stream ? stream.opened : await invoke<boolean>("open_media", { path: selected });
+      if (loadRequestRef.current !== requestId) return false;
+      if (!opened) {
+        playlist = stream?.playlist ?? [];
+        if (playlist.length === 0) return false;
       } else {
-        const existing = queueRef.current.indexOf(selected);
-        if (existing >= 0) {
-          setQueueIndex(existing);
+        controlRevisionRef.current += 1;
+        if (queueInfo) {
+          setQueue(queueInfo.items);
+          setQueueIndex(queueInfo.index);
         } else {
-          setQueue([selected]);
-          setQueueIndex(0);
+          const existing = queueRef.current.indexOf(selected);
+          if (existing >= 0) {
+            setQueueIndex(existing);
+          } else {
+            setQueue([selected]);
+            setQueueIndex(0);
+          }
         }
+        rememberRecent(selected);
+        if (subDelayRef.current !== 0) void changeSubDelay(0);
+        pendingResumeRef.current = readJson<Record<string, number>>(RESUME_KEY, {})[selected] ?? null;
+        lastResumeSaveRef.current = Date.now();
+        accentPreloadedForRef.current = null;
+        if (stream?.resolved_page && fetchAccent) applyPageAccent(selected, stream.accent);
+        if (stream?.title) nameStreams([{ url: selected, title: stream.title }]);
+        setFile(selected);
+        setMediaTitle(stream?.title ?? null);
+        // Radio and other sound-only streams are recognised once they are playing.
+        setHasVisual(isStream || !AUDIO_EXTENSIONS_RE.test(selected));
+        liveRef.current = false;
+        setTracks([]);
+        setActivePopover(null);
+        setPosition(0);
+        positionRef.current = 0;
+        setDuration(0);
+        durationRef.current = 0;
+        setPaused(false);
+        setEnded(false);
+        endedRef.current = false;
+        setEndedError(false);
+        setArtworkCaptureVersion((version) => version + 1);
+        return true;
       }
-      rememberRecent(selected);
-      if (subDelayRef.current !== 0) void changeSubDelay(0);
-      pendingResumeRef.current = readJson<Record<string, number>>(RESUME_KEY, {})[selected] ?? null;
-      lastResumeSaveRef.current = Date.now();
-      accentPreloadedForRef.current = null;
-      setFile(selected);
-      setMediaTitle(null);
-      setHasVisual(!AUDIO_EXTENSIONS_RE.test(selected));
-      setTracks([]);
-      setActivePopover(null);
-      setPosition(0);
-      positionRef.current = 0;
-      setDuration(0);
-      durationRef.current = 0;
-      setPaused(false);
-      setEnded(false);
-      endedRef.current = false;
-      setEndedError(false);
-      setArtworkCaptureVersion((version) => version + 1);
     } catch (reason) {
-      if (loadRequestRef.current === requestId) {
-        setError(String(reason));
-      }
+      if (loadRequestRef.current !== requestId) return false;
+      throw reason;
     } finally {
       endMediaLoad();
+    }
+    return openPlaylistLink(selected, playlist, depth);
+  }
+
+  // A playlist link fills the queue, then plays its first entry that works.
+  async function openPlaylistLink(source: string, entries: PlaylistEntry[], depth: number): Promise<boolean> {
+    if (depth >= 3) throw "This playlist only leads to more playlists.";
+    nameStreams(entries);
+    rememberRecent(source);
+    const items = entries.map((entry) => entry.url);
+    setQueue(items);
+    setQueueIndex(-1);
+    queueRef.current = items;
+    queueIndexRef.current = -1;
+    let failure: unknown;
+    for (let index = 0; index < Math.min(items.length, MAX_STREAM_TRIES); index += 1) {
+      try {
+        return await loadMedia(items[index], { items, index }, depth + 1);
+      } catch (reason) {
+        failure = reason;
+      }
+    }
+    throw failure;
+  }
+
+  async function openMediaPath(selected: string, queueInfo?: QueueInfo) {
+    try {
+      await loadMedia(selected, queueInfo);
+    } catch (reason) {
+      setError(String(reason));
     }
   }
 
@@ -1724,71 +1824,29 @@ export default function App() {
     setStreamDialogOpen(true);
   }
 
-  async function openYoutubeStream(event: FormEvent<HTMLFormElement>) {
+  async function submitStream(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (streamingRef.current) return;
     setStreamError(null);
 
-    const url = parseYoutubeUrl(streamUrl);
-    if (!url) {
-      setStreamError("Enter a valid HTTPS YouTube video URL.");
+    const link = streamUrl.trim();
+    if (!isStreamUrl(link)) {
+      setStreamError("Enter a full link, such as https://..., rtsp://... or rtmp://...");
       return;
     }
 
-    const requestId = loadRequestRef.current + 1;
-    loadRequestRef.current = requestId;
     streamingRef.current = true;
     setStreaming(true);
-    beginMediaLoad();
     try {
-      const fetchAccent = themeRef.current === "adaptive";
-      const result = await invoke<YoutubeOpenResult>("open_youtube", {
-        url: url.href,
-        fetchAccent,
-        bypassCache: false,
-      });
-      if (!result.opened || loadRequestRef.current !== requestId) return;
-      controlRevisionRef.current += 1;
-      pendingResumeRef.current = null;
-      if (subDelayRef.current !== 0) void changeSubDelay(0);
-      setQueue([]);
-      setQueueIndex(-1);
-      if (fetchAccent) {
-        accentPreloadedForRef.current = url.href;
-        if (result.accent) {
-          setAdaptiveAccent(result.accent);
-          setAdaptiveStatus("Accent sampled from the current artwork.");
-        } else {
-          setAdaptiveAccent("#72d6c6");
-          setAdaptiveStatus("No colorful cover art found; using the default accent.");
-        }
-      } else {
-        accentPreloadedForRef.current = null;
+      if (await loadMedia(link)) {
+        setStreamDialogOpen(false);
+        setStreamUrl("");
       }
-      setFile(url.href);
-      setMediaTitle(result.title);
-      setHasVisual(true);
-      setTracks([]);
-      setActivePopover(null);
-      setPosition(0);
-      positionRef.current = 0;
-      setDuration(0);
-      durationRef.current = 0;
-      setPaused(false);
-      setEnded(false);
-      endedRef.current = false;
-      setEndedError(false);
-      setArtworkCaptureVersion((version) => version + 1);
-      setStreamDialogOpen(false);
-      setStreamUrl("");
     } catch (reason) {
-      if (loadRequestRef.current === requestId) {
-        setStreamError(String(reason));
-      }
+      setStreamError(String(reason));
     } finally {
       streamingRef.current = false;
       setStreaming(false);
-      endMediaLoad();
     }
   }
 
@@ -1796,7 +1854,7 @@ export default function App() {
     if (!file) return;
     setError(null);
     const target = file;
-    const isRemote = target.startsWith("https://");
+    const isRemote = isStreamUrl(target);
     const fetchAccent = isRemote && themeRef.current === "adaptive";
     const requestId = loadRequestRef.current + 1;
     loadRequestRef.current = requestId;
@@ -1804,7 +1862,7 @@ export default function App() {
     try {
       let opened = false;
       if (isRemote) {
-        const result = await invoke<YoutubeOpenResult>("open_youtube", {
+        const result = await invoke<StreamOpenResult>("open_stream", {
           url: target,
           fetchAccent,
           bypassCache: endedError,
@@ -1812,16 +1870,7 @@ export default function App() {
         opened = result.opened;
         if (opened && loadRequestRef.current === requestId) {
           if (result.title) setMediaTitle(result.title);
-          if (fetchAccent) {
-            accentPreloadedForRef.current = target;
-            if (result.accent) {
-              setAdaptiveAccent(result.accent);
-              setAdaptiveStatus("Accent sampled from the current artwork.");
-            } else {
-              setAdaptiveAccent("#72d6c6");
-              setAdaptiveStatus("No colorful cover art found; using the default accent.");
-            }
-          }
+          if (fetchAccent && result.resolved_page) applyPageAccent(target, result.accent);
         }
       } else {
         opened = await invoke<boolean>("open_media", { path: target });
@@ -2011,9 +2060,11 @@ export default function App() {
   const visibleSettingsSections = SETTINGS_SECTIONS.filter((section) =>
     section.label.toLowerCase().includes(settingsSearch.trim().toLowerCase()),
   );
-  const title = file?.startsWith("https://")
-    ? mediaTitle || "YouTube stream"
-    : file?.split(/[\\/]/).pop() ?? "Choose a video or audio file";
+  const title = !file
+    ? "Choose a video or audio file"
+    : isStreamUrl(file)
+      ? mediaTitle ?? streamNames[file] ?? mediaInfo.title ?? urlLabel(file)
+      : fileName(file);
 
   return (
     <main className={`app-shell ${miniMode ? "mini" : ""}`}>
@@ -2028,7 +2079,7 @@ export default function App() {
         </button>
         <button className="nav-tab" onClick={showStreamDialog}>
           <span className="stream-glyph" aria-hidden="true">▶</span>
-          YouTube
+          Network stream
         </button>
         <div className="breadcrumb" data-tauri-drag-region>
           <strong>{file ? title : "No media selected"}</strong>
@@ -2144,7 +2195,7 @@ export default function App() {
             <img className="welcome-mark" src="/favicon.svg" alt="" draggable={false} />
             <p className="eyebrow">YOUR MEDIA, YOUR WAY</p>
             <h1>Ready when you are.</h1>
-            <p className="welcome-subtitle">Open files or a whole folder, drop them in, or paste a YouTube link.</p>
+            <p className="welcome-subtitle">Open files or a whole folder, drop them in, or play a network stream.</p>
             <div className="welcome-actions">
               <button className="open-button" onClick={openFile}>
                 <Icon name="plus" size={16} />
@@ -2156,7 +2207,7 @@ export default function App() {
               </button>
               <button className="welcome-secondary-button" onClick={showStreamDialog}>
                 <Icon name="video" size={15} />
-                YouTube link
+                Network stream
               </button>
             </div>
             {recents.length > 0 && (
@@ -2177,8 +2228,8 @@ export default function App() {
                         <Icon name={isAudioPath(item.path) ? "music" : "video"} size={15} />
                       </span>
                       <span className="recent-text">
-                        <strong>{fileStem(item.path)}</strong>
-                        <small>{fileName(item.path).split(".").pop()?.toUpperCase()}</small>
+                        <strong>{displayName(item.path, streamNames)}</strong>
+                        <small>{isStreamUrl(item.path) ? "STREAM" : fileName(item.path).split(".").pop()?.toUpperCase()}</small>
                       </span>
                     </button>
                   ))}
@@ -2480,7 +2531,7 @@ export default function App() {
                         index + 1
                       )}
                     </span>
-                    <span className="queue-name">{fileStem(item)}</span>
+                    <span className="queue-name">{displayName(item, streamNames)}</span>
                   </button>
                   {index !== queueIndex && (
                     <button className="queue-remove" onClick={() => removeFromQueue(index)} aria-label="Remove from queue">
@@ -2511,32 +2562,37 @@ export default function App() {
               role="dialog"
               aria-modal="true"
               aria-labelledby="stream-dialog-title"
-              onSubmit={(event) => void openYoutubeStream(event)}
+              onSubmit={(event) => void submitStream(event)}
             >
               <div className="panel-heading">
-                <strong id="stream-dialog-title">Play a YouTube video</strong>
+                <strong id="stream-dialog-title">Network stream</strong>
                 <button
                   type="button"
                   onClick={() => setStreamDialogOpen(false)}
-                  aria-label="Close YouTube stream dialog"
+                  aria-label="Close network stream dialog"
                   disabled={streaming}
                 >
                   <Icon name="close" size={14} />
                 </button>
               </div>
-              <label htmlFor="youtube-stream-url">YouTube URL</label>
+              <label htmlFor="stream-url">Link</label>
               <input
-                id="youtube-stream-url"
-                type="url"
+                id="stream-url"
+                type="text"
+                inputMode="url"
+                spellCheck={false}
                 autoComplete="url"
                 autoFocus
                 required
                 disabled={streaming}
-                placeholder="https://www.youtube.com/watch?v=..."
+                placeholder="https://...  or  rtsp://..."
                 value={streamUrl}
                 onChange={(event) => setStreamUrl(event.currentTarget.value)}
               />
-              <p className="stream-help">Public YouTube video and Shorts links are supported.</p>
+              <p className="stream-help">
+                Video and audio links, internet radio, live streams, playlists (.m3u, .pls), RTSP, RTMP, and pages
+                from YouTube and other video sites.
+              </p>
               {streamError && <p className="stream-error" role="alert">{streamError}</p>}
               <div className="stream-actions">
                 <button
@@ -2548,7 +2604,7 @@ export default function App() {
                   Cancel
                 </button>
                 <button className="open-button stream-submit" type="submit" disabled={streaming}>
-                  {streaming ? "Resolving..." : "Play stream"}
+                  {streaming ? "Opening..." : "Play stream"}
                 </button>
               </div>
             </form>

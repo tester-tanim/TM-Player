@@ -6,8 +6,9 @@ mod remote;
 mod spectrum;
 
 use media::{
-    current_unix_secs, Chapter, resolve_youtube_stream, store_cached_youtube_stream, youtube_artwork_accent,
-    MediaPlayer, PlaybackState, ResolvedYoutubeStream,
+    current_unix_secs, is_youtube_video_url, probe_stream, resolve_page_stream,
+    store_cached_stream, validate_stream_url, youtube_artwork_accent, Chapter, MediaPlayer,
+    PlaybackState, PlaylistEntry, ResolvedStream, StreamProbe,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -22,14 +23,18 @@ struct AppState {
     player: Arc<Mutex<MediaPlayer>>,
     latest_load_id: Arc<AtomicU64>,
     initial_file: Mutex<Option<String>>,
-    youtube_cache: Arc<Mutex<HashMap<String, ResolvedYoutubeStream>>>,
+    stream_cache: Arc<Mutex<HashMap<String, ResolvedStream>>>,
 }
 
-#[derive(Serialize)]
-struct YoutubeOpenResult {
+#[derive(Serialize, Default)]
+struct StreamOpenResult {
     opened: bool,
     title: Option<String>,
     accent: Option<String>,
+    /// The link was a web page, so the title and accent come from yt-dlp.
+    resolved_page: bool,
+    /// The entries, when the link turned out to be a playlist. Nothing is opened then.
+    playlist: Vec<PlaylistEntry>,
 }
 
 const MEDIA_EXTENSIONS: [&str; 17] = [
@@ -116,7 +121,7 @@ fn main() {
             take_initial_file,
             list_media_folder,
             open_media,
-            open_youtube,
+            open_stream,
             get_adaptive_accent,
             get_audio_artwork,
             load_subtitle,
@@ -165,7 +170,7 @@ fn main() {
                 player: Arc::new(Mutex::new(MediaPlayer::new(window_id)?)),
                 latest_load_id: Arc::new(AtomicU64::new(0)),
                 initial_file: Mutex::new(find_initial_cli_file()),
-                youtube_cache: Arc::new(Mutex::new(HashMap::new())),
+                stream_cache: Arc::new(Mutex::new(HashMap::new())),
             });
             Ok(())
         })
@@ -248,83 +253,126 @@ async fn open_media(
     .map_err(|error| format!("Media opening failed: {error}"))?
 }
 
+/// Plays a network link: a media file, a live stream, a playlist or a web page with a video.
 #[tauri::command]
-async fn open_youtube(
+async fn open_stream(
     url: String,
     fetch_accent: bool,
     bypass_cache: Option<bool>,
     state: tauri::State<'_, AppState>,
-) -> Result<YoutubeOpenResult, String> {
+) -> Result<StreamOpenResult, String> {
     let load_id = state.latest_load_id.fetch_add(1, Ordering::AcqRel) + 1;
     let player = Arc::clone(&state.player);
     let latest_load_id = Arc::clone(&state.latest_load_id);
-    let youtube_cache = Arc::clone(&state.youtube_cache);
+    let stream_cache = Arc::clone(&state.stream_cache);
     let bypass_cache = bypass_cache.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let cache_key = url.trim().to_owned();
+        let url = validate_stream_url(&url)?;
+        let superseded = || latest_load_id.load(Ordering::Acquire) != load_id;
+
+        // Only web pages that yt-dlp had to resolve are kept here.
         let cached = if bypass_cache {
-            if let Ok(mut cache) = youtube_cache.lock() {
-                cache.remove(&cache_key);
+            if let Ok(mut cache) = stream_cache.lock() {
+                cache.remove(&url);
             }
             None
         } else {
             let now = current_unix_secs();
-            youtube_cache
+            stream_cache
                 .lock()
                 .ok()
-                .and_then(|cache| cache.get(&cache_key).filter(|entry| entry.is_fresh(now)).cloned())
+                .and_then(|cache| cache.get(&url).filter(|entry| entry.is_fresh(now)).cloned())
         };
 
-        let mut stream = match cached {
+        // None means mpv can play the link as it is.
+        let page = match cached {
             Some(mut entry) => {
                 if fetch_accent && !entry.accent_attempted {
-                    entry.accent = youtube_artwork_accent(&cache_key).ok().flatten();
+                    entry.accent = youtube_artwork_accent(&url).ok().flatten();
                     entry.accent_attempted = true;
-                    if let Ok(mut cache) = youtube_cache.lock() {
-                        store_cached_youtube_stream(&mut cache, cache_key.clone(), entry.clone());
+                    if let Ok(mut cache) = stream_cache.lock() {
+                        store_cached_stream(&mut cache, url.clone(), entry.clone());
                     }
                 }
-                entry
+                Some(entry)
             }
             None => {
-                let resolved = resolve_youtube_stream(&cache_key, fetch_accent)?;
-                if let Ok(mut cache) = youtube_cache.lock() {
-                    store_cached_youtube_stream(&mut cache, cache_key.clone(), resolved.clone());
+                // YouTube links are always pages, so there is no point probing them.
+                let needs_resolving = is_youtube_video_url(&url)
+                    || match probe_stream(&url, superseded)? {
+                        None => return Ok(StreamOpenResult::default()),
+                        Some(StreamProbe::Media) => false,
+                        Some(StreamProbe::Playlist(playlist)) if playlist.is_empty() => {
+                            return Err("That playlist has no links that can be played.".into());
+                        }
+                        Some(StreamProbe::Playlist(playlist)) => {
+                            return Ok(StreamOpenResult {
+                                playlist,
+                                ..Default::default()
+                            });
+                        }
+                        Some(StreamProbe::Unreadable(reason)) => {
+                            if !url.starts_with("http") {
+                                return Err(format!("Could not play this link: {reason}."));
+                            }
+                            true
+                        }
+                    };
+                if needs_resolving {
+                    let mut resolved = resolve_page_stream(&url, fetch_accent)?;
+                    let mut answers = resolved.answers(superseded);
+                    // A second request usually gets addresses that work.
+                    if !answers && !superseded() {
+                        resolved = resolve_page_stream(&url, fetch_accent)?;
+                        answers = resolved.answers(superseded);
+                    }
+                    if answers {
+                        if let Ok(mut cache) = stream_cache.lock() {
+                            store_cached_stream(&mut cache, url.clone(), resolved.clone());
+                        }
+                    }
+                    Some(resolved)
+                } else {
+                    None
                 }
-                resolved
             }
         };
 
-        let title = stream.title.take();
-        let accent = stream.accent.take();
-        if latest_load_id.load(Ordering::Acquire) != load_id {
-            return Ok(YoutubeOpenResult {
-                opened: false,
-                title: None,
-                accent: None,
-            });
+        if superseded() {
+            return Ok(StreamOpenResult::default());
         }
         let mut guard = player
             .lock()
             .map_err(|_| "media player lock failed".to_string())?;
-        if latest_load_id.load(Ordering::Acquire) != load_id {
-            return Ok(YoutubeOpenResult {
-                opened: false,
-                title: None,
-                accent: None,
-            });
+        if superseded() {
+            return Ok(StreamOpenResult::default());
         }
-        guard
-            .open_youtube_stream(stream)
-            .map_err(|error| error.to_string())?;
-        Ok(YoutubeOpenResult {
-            opened: true,
-            title,
-            accent,
-        })
+        let result = match page {
+            Some(stream) => {
+                let result = StreamOpenResult {
+                    opened: true,
+                    title: stream.title.clone(),
+                    accent: stream.accent.clone(),
+                    resolved_page: true,
+                    ..Default::default()
+                };
+                guard
+                    .open_page_stream(stream)
+                    .map_err(|error| error.to_string())?;
+                result
+            }
+            None => {
+                guard.open(&url).map_err(|error| error.to_string())?;
+                StreamOpenResult {
+                    opened: true,
+                    ..Default::default()
+                }
+            }
+        };
+        Ok(result)
     })
     .await
-    .map_err(|error| format!("YouTube stream resolution failed: {error}"))?
+    .map_err(|error| format!("Opening the link failed: {error}"))?
 }
 
 #[tauri::command]
@@ -369,8 +417,8 @@ async fn get_adaptive_accent(
 ) -> Result<Option<String>, String> {
     let player = Arc::clone(&state.player);
     tauri::async_runtime::spawn_blocking(move || {
-        if source.starts_with("https://") {
-            return media::youtube_artwork_accent(&source);
+        if is_youtube_video_url(&source) {
+            return youtube_artwork_accent(&source);
         }
         let screenshot_path = {
             let guard = player

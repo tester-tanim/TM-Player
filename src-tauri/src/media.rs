@@ -21,6 +21,15 @@ const YT_DLP_FORMAT: &str =
 const YT_STREAM_CACHE_LIMIT: usize = 32;
 const YT_STREAM_EXPIRY_MARGIN_SECS: u64 = 300;
 const YT_STREAM_DEFAULT_TTL_SECS: u64 = 600;
+/// How long a link may take to answer before it is given up on.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_PLAYLIST_ENTRIES: i64 = 1000;
+/// Network protocols a link may use. Anything else, such as local files, is refused.
+const STREAM_SCHEMES: [&str; 15] = [
+    "http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "rtmpt", "rtp", "udp", "mms", "mmsh",
+    "mmst", "ftp", "ftps", "srt",
+];
+const INVALID_LINK: &str = "Enter a full link, such as https://..., rtsp://... or rtmp://...";
 /// Above 100 the sound is amplified, for quiet videos.
 const MAX_VOLUME: f64 = 200.0;
 /// Night mode: turns loud parts down and lifts quiet ones.
@@ -37,9 +46,11 @@ const MPV_FORMAT_NODE_MAP: c_int = 8;
 
 const MPV_EVENT_START_FILE: c_int = 6;
 const MPV_EVENT_END_FILE: c_int = 7;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
 
 const MPV_END_FILE_REASON_EOF: c_int = 0;
 const MPV_END_FILE_REASON_ERROR: c_int = 4;
+const MPV_END_FILE_REASON_REDIRECT: c_int = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -115,6 +126,8 @@ pub struct PlaybackState {
     ended: bool,
     error: Option<String>,
     has_visual: bool,
+    /// A stream that cannot be wound back to its start.
+    live: bool,
     speed: f64,
     tracks: Vec<MediaTrack>,
     title: Option<String>,
@@ -138,7 +151,7 @@ pub struct MediaPlayer {
 }
 
 #[derive(Clone)]
-pub struct ResolvedYoutubeStream {
+pub struct ResolvedStream {
     video_url: String,
     audio_url: Option<String>,
     pub title: Option<String>,
@@ -147,9 +160,22 @@ pub struct ResolvedYoutubeStream {
     expires_at: u64,
 }
 
-impl ResolvedYoutubeStream {
+impl ResolvedStream {
     pub fn is_fresh(&self, now_secs: u64) -> bool {
         now_secs < self.expires_at
+    }
+
+    /// Whether the addresses can be read. YouTube refuses some of those it hands out.
+    pub fn answers(&self, cancelled: impl Fn() -> bool) -> bool {
+        [Some(&self.video_url), self.audio_url.as_ref()]
+            .into_iter()
+            .flatten()
+            .all(|address| {
+                !matches!(
+                    probe_stream(address, &cancelled),
+                    Ok(Some(StreamProbe::Unreadable(_)))
+                )
+            })
     }
 }
 
@@ -179,10 +205,10 @@ fn stream_expiry_unix_secs(video_url: &str, audio_url: Option<&str>, now_secs: u
     }
 }
 
-pub fn store_cached_youtube_stream(
-    cache: &mut HashMap<String, ResolvedYoutubeStream>,
+pub fn store_cached_stream(
+    cache: &mut HashMap<String, ResolvedStream>,
     key: String,
-    stream: ResolvedYoutubeStream,
+    stream: ResolvedStream,
 ) {
     let now = current_unix_secs();
     cache.retain(|_, entry| entry.is_fresh(now));
@@ -227,11 +253,134 @@ pub fn wait_until_file_ends(mpv: &Mpv, timeout: Duration) -> bool {
     false
 }
 
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct PlaylistEntry {
+    pub url: String,
+    pub title: Option<String>,
+}
+
+/// What a network link turned out to be.
+#[derive(Debug)]
+pub enum StreamProbe {
+    /// mpv can play the link itself.
+    Media,
+    /// A list of other links, such as an .m3u or .pls file.
+    Playlist(Vec<PlaylistEntry>),
+    /// mpv cannot read it. It may be a web page with a video on it.
+    Unreadable(String),
+}
+
+/// Checks a link and tidies it up for mpv.
+pub fn validate_stream_url(input: &str) -> Result<String, String> {
+    let text = input.trim();
+    let Some((scheme, rest)) = text.split_once("://") else {
+        return Err(INVALID_LINK.to_string());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if !STREAM_SCHEMES.contains(&scheme.as_str())
+        || rest.is_empty()
+        || text.chars().any(char::is_control)
+    {
+        return Err(INVALID_LINK.to_string());
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
+/// Loads a link in a second, silent player to see what it is, so that a bad link
+/// leaves whatever is playing untouched. None if `cancelled` turned true meanwhile.
+pub fn probe_stream(
+    url: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<StreamProbe>, String> {
+    let failed = |error: libmpv::Error| format!("Could not check this link: {error}");
+    let mpv = Mpv::with_initializer(|init| {
+        init.set_property("vo", "null")?;
+        init.set_property("ao", "null")?;
+        init.set_property("pause", true)?;
+        init.set_property("ytdl", false)?;
+        Ok(())
+    })
+    .map_err(failed)?;
+    run_mpv_command(&mpv, &["loadfile", url]).map_err(failed)?;
+
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    while Instant::now() < deadline {
+        if cancelled() {
+            return Ok(None);
+        }
+        let event = unsafe { mpv_wait_event(mpv.ctx.as_ptr().cast::<c_void>(), 0.1) };
+        if event.is_null() {
+            continue;
+        }
+        let event = unsafe { &*event };
+        match event.event_id {
+            MPV_EVENT_FILE_LOADED => return Ok(Some(StreamProbe::Media)),
+            MPV_EVENT_END_FILE if !event.data.is_null() => {
+                let end = unsafe { &*(event.data.cast::<MpvEventEndFile>()) };
+                return Ok(Some(match end.reason {
+                    MPV_END_FILE_REASON_REDIRECT => {
+                        StreamProbe::Playlist(read_playlist(&mpv, url))
+                    }
+                    MPV_END_FILE_REASON_ERROR => {
+                        StreamProbe::Unreadable(mpv_error_message(end.error))
+                    }
+                    _ => StreamProbe::Unreadable("there is nothing to play".to_string()),
+                }));
+            }
+            _ => {}
+        }
+    }
+    Err("The server took too long to answer.".to_string())
+}
+
+/// The links mpv found in the playlist at `source`. Entries that are not network links are
+/// dropped, so a downloaded playlist cannot make the player open files on this computer.
+fn read_playlist(mpv: &Mpv, source: &str) -> Vec<PlaylistEntry> {
+    let base = Url::parse(source).ok();
+    let count: i64 = mpv.get_property("playlist/count").unwrap_or(0);
+    (0..count.min(MAX_PLAYLIST_ENTRIES))
+        .filter_map(|index| {
+            let url: String = mpv
+                .get_property(&format!("playlist/{index}/filename"))
+                .ok()?;
+            let url = match &base {
+                Some(base) => keep_on_server(url, base),
+                None => url,
+            };
+            let url = validate_stream_url(&url).ok()?;
+            let title = mpv
+                .get_property::<String>(&format!("playlist/{index}/title"))
+                .ok()
+                .filter(|title| !title.trim().is_empty());
+            Some(PlaylistEntry { url, title })
+        })
+        .collect()
+}
+
+/// mpv reads "/name.mp3" in a playlist as a path on this computer ("C:\name.mp3"). In a
+/// playlist from a server it means a path on that server, which is where this points it.
+fn keep_on_server(entry: String, base: &Url) -> String {
+    if entry.contains("://") {
+        return entry;
+    }
+    let path = match entry.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &entry[2..],
+        _ => &entry,
+    }
+    .replace('\\', "/");
+    match base.join(&path) {
+        Ok(joined) if path.starts_with('/') => joined.into(),
+        _ => entry,
+    }
+}
+
 impl MediaPlayer {
     pub fn new(window_id: Option<i64>) -> Result<Self, libmpv::Error> {
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("audio-display", "embedded-first")?;
             init.set_property("hwdec", "auto-safe")?;
+            // Pages are resolved with the bundled yt-dlp, not with whatever this PC has installed.
+            init.set_property("ytdl", false)?;
             init.set_property("volume-max", MAX_VOLUME)?;
             init.set_property("volume", 70.0)?;
             if let Some(window_id) = window_id {
@@ -251,7 +400,7 @@ impl MediaPlayer {
 
     pub fn open(&mut self, path: &str) -> Result<(), libmpv::Error> {
         self.drain_events();
-        let entry_id = self.load_file(path, None)?;
+        let entry_id = self.load_file(path, &[])?;
         self.expected_entry_id = entry_id;
         self.ended = false;
         self.last_error = None;
@@ -259,12 +408,20 @@ impl MediaPlayer {
         Ok(())
     }
 
-    pub fn open_youtube_stream(
+    pub fn open_page_stream(
         &mut self,
-        stream: ResolvedYoutubeStream,
+        stream: ResolvedStream,
     ) -> Result<(), libmpv::Error> {
         self.drain_events();
-        let entry_id = self.load_file(&stream.video_url, stream.audio_url.as_deref())?;
+        let mut options = Vec::new();
+        if let Some(audio) = stream.audio_url.as_deref() {
+            options.push(("audio-file", audio));
+        }
+        // Without this the title would be the stream's address.
+        if let Some(title) = stream.title.as_deref() {
+            options.push(("force-media-title", title));
+        }
+        let entry_id = self.load_file(&stream.video_url, &options)?;
         self.expected_entry_id = entry_id;
         self.ended = false;
         self.last_error = None;
@@ -272,7 +429,11 @@ impl MediaPlayer {
         Ok(())
     }
 
-    fn load_file(&self, url: &str, audio_url: Option<&str>) -> Result<Option<i64>, libmpv::Error> {
+    fn load_file(
+        &self,
+        url: &str,
+        options: &[(&str, &str)],
+    ) -> Result<Option<i64>, libmpv::Error> {
         let cmd = CString::new("loadfile")?;
         let url = CString::new(url)?;
         let flags = CString::new("replace")?;
@@ -298,34 +459,38 @@ impl MediaPlayer {
         ];
 
         // Keep CStrings and map storage alive until mpv_command_node returns.
-        let audio_key: CString;
-        let audio_val: CString;
-        let mut opt_key_ptr: *mut c_char;
-        let mut opt_val_node: MpvNode;
-        let mut opt_list: MpvNodeList;
-
-        if let Some(audio) = audio_url {
-            audio_key = CString::new("audio-file")?;
-            audio_val = CString::new(audio)?;
-            opt_key_ptr = audio_key.as_ptr().cast_mut();
-            opt_val_node = MpvNode {
+        let keys = options
+            .iter()
+            .map(|(key, _)| CString::new(*key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = options
+            .iter()
+            .map(|(_, value)| CString::new(*value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut key_ptrs: Vec<*mut c_char> =
+            keys.iter().map(|key| key.as_ptr().cast_mut()).collect();
+        let mut value_nodes: Vec<MpvNode> = values
+            .iter()
+            .map(|value| MpvNode {
                 u: MpvNodeData {
-                    string: audio_val.as_ptr().cast_mut(),
+                    string: value.as_ptr().cast_mut(),
                 },
                 format: MPV_FORMAT_STRING,
-            };
-            opt_list = MpvNodeList {
-                num: 1,
-                values: &mut opt_val_node,
-                keys: &mut opt_key_ptr,
-            };
+            })
+            .collect();
+        let mut option_list = MpvNodeList {
+            num: options.len() as c_int,
+            values: value_nodes.as_mut_ptr(),
+            keys: key_ptrs.as_mut_ptr(),
+        };
+        if !options.is_empty() {
             nodes.push(MpvNode {
                 u: MpvNodeData { int64: -1 },
                 format: MPV_FORMAT_INT64,
             });
             nodes.push(MpvNode {
                 u: MpvNodeData {
-                    list: &mut opt_list,
+                    list: &mut option_list,
                 },
                 format: MPV_FORMAT_NODE_MAP,
             });
@@ -441,6 +606,7 @@ impl MediaPlayer {
                         ended: self.ended,
                         error: self.last_error.take(),
                         has_visual: false,
+                        live: false,
                         speed,
                         tracks: Vec::new(),
                         title: None,
@@ -469,9 +635,12 @@ impl MediaPlayer {
             ended: self.ended,
             error: self.last_error.take(),
             has_visual,
+            // "Partially" means only what is still buffered can be revisited.
+            live: !self.mpv.get_property("seekable").unwrap_or(true)
+                || self.mpv.get_property("partially-seekable").unwrap_or(false),
             speed,
             tracks,
-            title: self.optional_metadata("media-title"),
+            title: self.tagged_title(),
             artist: self.optional_metadata("metadata/by-key/artist"),
             album: self.optional_metadata("metadata/by-key/album"),
         }))
@@ -482,6 +651,15 @@ impl MediaPlayer {
             .get_property::<String>(property)
             .ok()
             .filter(|value| !value.trim().is_empty())
+    }
+
+    /// The title the media carries, or a radio station's name. Without either, mpv answers
+    /// with the file name, which would hide the better name a playlist may have given.
+    fn tagged_title(&self) -> Option<String> {
+        let file_name = self.optional_metadata("filename");
+        self.optional_metadata("media-title")
+            .filter(|title| Some(title) != file_name.as_ref())
+            .or_else(|| self.optional_metadata("metadata/by-key/icy-name"))
     }
 
     pub fn load_subtitle(&self, path: &str) -> Result<(), String> {
@@ -1116,7 +1294,7 @@ fn parse_yt_dlp_output(stdout: &str) -> Result<(String, Option<String>, Option<S
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
-        return Err("yt-dlp did not return playable YouTube video and audio streams.".to_string());
+        return Err("yt-dlp did not return a playable stream.".to_string());
     }
 
     let (title, url_lines) = if lines.len() >= 2 && !lines[0].starts_with("http") {
@@ -1138,7 +1316,7 @@ fn parse_yt_dlp_output(stdout: &str) -> Result<(String, Option<String>, Option<S
     };
 
     if !(1..=2).contains(&url_lines.len()) {
-        return Err("yt-dlp did not return playable YouTube video and audio streams.".to_string());
+        return Err("yt-dlp did not return a playable stream.".to_string());
     }
 
     Ok((
@@ -1165,6 +1343,9 @@ fn run_yt_dlp_stream_query(
         "--quiet",
         "--skip-download",
         "--no-playlist",
+        // A page that is only a list of videos plays its first one.
+        "--playlist-items",
+        "1",
         "--extractor-args",
         extractor_args,
         "--format",
@@ -1186,11 +1367,38 @@ fn run_yt_dlp_stream_query(
     run_command_with_timeout(&mut command, YT_DLP_TIMEOUT, "the bundled yt-dlp helper")
 }
 
-pub fn resolve_youtube_stream(
+/// What to tell the viewer when yt-dlp gives up: its error without the developer detail.
+fn page_error(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("ERROR:"))
+        .unwrap_or(stderr)
+        .trim_start_matches("ERROR:")
+        .trim();
+    if line.is_empty() || line.contains("Unsupported URL") {
+        return "This link has no video or audio that can be played.".to_string();
+    }
+    // Lines read "[site] id: message".
+    let message = match line.strip_prefix('[').and_then(|rest| rest.split_once("] ")) {
+        Some((_, rest)) => rest.split_once(": ").map_or(rest, |(_, message)| message),
+        None => line,
+    };
+    // Drops notes on yt-dlp's command line options.
+    let message = message.split(" (caused by").next().unwrap_or(message);
+    let message = message.split(" Use --").next().unwrap_or(message);
+    format!("Could not play this link: {message}")
+}
+
+pub fn resolve_page_stream(
     input: &str,
     fetch_accent: bool,
-) -> Result<ResolvedYoutubeStream, String> {
-    let url = validate_youtube_url(input)?;
+) -> Result<ResolvedStream, String> {
+    let url = Url::parse(input).map_err(|_| INVALID_LINK.to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(INVALID_LINK.to_string());
+    }
+    let is_youtube = is_youtube_video_url(input);
     let yt_dlp = find_bundled_yt_dlp()?;
     let temp_dir = if fetch_accent {
         let capture_id = ARTWORK_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
@@ -1214,7 +1422,7 @@ pub fn resolve_youtube_stream(
             "youtube:skip=dash,hls,translated_subs",
         )?;
         // Retry without skipping DASH/HLS so live streams or manifest-only videos still play.
-        if !output.status.success() {
+        if is_youtube && !output.status.success() {
             output = run_yt_dlp_stream_query(
                 &yt_dlp,
                 &url,
@@ -1224,13 +1432,7 @@ pub fn resolve_youtube_stream(
         }
 
         if !output.status.success() {
-            let details = String::from_utf8_lossy(&output.stderr);
-            let details = details.trim();
-            return Err(if details.is_empty() {
-                "yt-dlp could not resolve this YouTube URL.".to_string()
-            } else {
-                format!("yt-dlp could not resolve this YouTube URL: {details}")
-            });
+            return Err(page_error(&String::from_utf8_lossy(&output.stderr)));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1242,7 +1444,7 @@ pub fn resolve_youtube_stream(
         let expires_at =
             stream_expiry_unix_secs(&video_url, audio_url.as_deref(), current_unix_secs());
 
-        Ok(ResolvedYoutubeStream {
+        Ok(ResolvedStream {
             video_url,
             audio_url,
             title,
@@ -1397,6 +1599,10 @@ fn validate_youtube_url(input: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+pub fn is_youtube_video_url(input: &str) -> bool {
+    validate_youtube_url(input).is_ok()
+}
+
 fn find_bundled_yt_dlp() -> Result<PathBuf, String> {
     let executable =
         std::env::current_exe().map_err(|error| format!("Could not locate TM Player: {error}"))?;
@@ -1420,8 +1626,8 @@ fn find_bundled_yt_dlp() -> Result<PathBuf, String> {
 mod tests {
     use super::{
         dominant_artwork_accent, is_property_unavailable, load_artwork_image, parse_yt_dlp_output,
-        store_cached_youtube_stream, stream_expiry_unix_secs, validate_youtube_url, MediaPlayer,
-        ResolvedYoutubeStream,
+        page_error, probe_stream, store_cached_stream, stream_expiry_unix_secs, validate_stream_url,
+        validate_youtube_url, MediaPlayer, ResolvedStream, StreamProbe,
     };
     use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb};
     use std::io::Cursor;
@@ -1618,7 +1824,10 @@ mod tests {
         let entry_id = player
             .load_file(
                 "file:///nonexistent-${test}.mkv",
-                Some("file:///nonexistent,audio.m4a"),
+                &[
+                    ("audio-file", "file:///nonexistent,audio.m4a"),
+                    ("force-media-title", "A title, with \"quotes\" = and commas"),
+                ],
             )
             .expect("loadfile node command succeeds");
         assert!(entry_id.is_some());
@@ -1641,6 +1850,152 @@ mod tests {
         let blue = u8::from_str_radix(&accent[5..7], 16).unwrap();
         assert!(red > green.saturating_mul(2));
         assert!(red > blue.saturating_mul(2));
+    }
+
+    #[test]
+    fn explains_why_a_page_could_not_be_played() {
+        assert_eq!(
+            page_error("WARNING: x\nERROR: [generic] a: Unable to download webpage: HTTP Error 404: Not Found (caused by <HTTPError 404: Not Found>)\n"),
+            "Could not play this link: Unable to download webpage: HTTP Error 404: Not Found"
+        );
+        assert_eq!(
+            page_error("ERROR: [youtube] abc123: Video unavailable"),
+            "Could not play this link: Video unavailable"
+        );
+        assert_eq!(
+            page_error("ERROR: [vimeo] 1: The web client only works when logged-in. Use --cookies, --netrc"),
+            "Could not play this link: The web client only works when logged-in."
+        );
+        for nothing in ["", "ERROR: Unsupported URL: https://example.com/"] {
+            assert_eq!(
+                page_error(nothing),
+                "This link has no video or audio that can be played."
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_network_links_and_refuses_everything_else() {
+        for link in [
+            "http://radio.example.com:8000/live",
+            "https://example.com/video.mp4",
+            "rtsp://user:pass@192.168.1.10/cam",
+            "rtmp://example.com/live/stream",
+            "udp://@239.0.0.1:1234",
+        ] {
+            assert_eq!(validate_stream_url(link).as_deref(), Ok(link));
+        }
+        assert_eq!(
+            validate_stream_url("  HTTPS://example.com/a.mp3 ").as_deref(),
+            Ok("https://example.com/a.mp3")
+        );
+        for link in [
+            "",
+            "example.com/video.mp4",
+            "C:\\Videos\\film.mp4",
+            "file:///C:/Videos/film.mp4",
+            "edl://file.mp4",
+            "lavf://file:film.mp4",
+            "https://",
+            "https://example.com/a\nb",
+        ] {
+            assert!(validate_stream_url(link).is_err(), "{link:?} was accepted");
+        }
+    }
+
+    /// Serves each path's text once per request on a local port, like a small web server.
+    fn serve(routes: Vec<(&'static str, &'static str, Vec<u8>)>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = [0u8; 2048];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let found = routes.iter().find(|route| route.0 == path);
+                let (status, kind, body) = match found {
+                    Some((_, kind, body)) => ("200 OK", *kind, body.as_slice()),
+                    None => ("404 Not Found", "text/plain", &b"no"[..]),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+        address
+    }
+
+    /// One second of silence as a mono WAV file.
+    fn silent_wav() -> Vec<u8> {
+        let data = 16000u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data.to_le_bytes());
+        wav.resize(wav.len() + data as usize, 0);
+        wav
+    }
+
+    #[test]
+    fn tells_media_playlists_and_web_pages_apart() {
+        let list = "#EXTM3U\n#EXTINF:-1,First station\n/sound.wav\n\
+                    #EXTINF:-1,A file on this computer\nfile:///C:/secret.wav\n\
+                    #EXTINF:-1,Second station\nsound.wav?mirror=2\n";
+        let server = serve(vec![
+            ("/sound.wav", "audio/wav", silent_wav()),
+            ("/list.m3u", "audio/x-mpegurl", list.into()),
+            (
+                "/page",
+                "text/html",
+                b"<!doctype html><html><body>A page</body></html>".to_vec(),
+            ),
+        ]);
+        let probe = |path: &str| {
+            probe_stream(&format!("{server}{path}"), || false)
+                .expect("probe runs")
+                .expect("not cancelled")
+        };
+
+        assert!(matches!(probe("/sound.wav"), StreamProbe::Media));
+        assert!(matches!(probe("/page"), StreamProbe::Unreadable(_)));
+        assert!(matches!(probe("/missing"), StreamProbe::Unreadable(_)));
+        let StreamProbe::Playlist(entries) = probe("/list.m3u") else {
+            panic!("the list was not recognised");
+        };
+        let found: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.url.as_str(), entry.title.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (format!("{server}/sound.wav").as_str(), Some("First station")),
+                // Asked of the server, never read from this computer.
+                (
+                    format!("{server}/secret.wav").as_str(),
+                    Some("A file on this computer")
+                ),
+                (
+                    format!("{server}/sound.wav?mirror=2").as_str(),
+                    Some("Second station")
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -1684,7 +2039,7 @@ mod tests {
         let mut cache = std::collections::HashMap::new();
         cache.insert(
             "expired".to_string(),
-            ResolvedYoutubeStream {
+            ResolvedStream {
                 video_url: "https://example.com/old".to_string(),
                 audio_url: None,
                 title: None,
@@ -1693,10 +2048,10 @@ mod tests {
                 expires_at: 1,
             },
         );
-        store_cached_youtube_stream(
+        store_cached_stream(
             &mut cache,
             "fresh".to_string(),
-            ResolvedYoutubeStream {
+            ResolvedStream {
                 video_url: "https://example.com/new".to_string(),
                 audio_url: None,
                 title: Some("Fresh".to_string()),

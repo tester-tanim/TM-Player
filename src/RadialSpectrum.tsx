@@ -61,7 +61,7 @@ export function RadialSpectrum({ path, position, playing, speed, artwork }: Prop
     let previous = performance.now();
 
     const load = (index: number) => {
-      if (!isTauri() || path.startsWith("https://") || chunks.has(index) || pending.has(index)) return;
+      if (!isTauri() || path.includes("://") || chunks.has(index) || pending.has(index)) return;
       pending.add(index);
       void invoke<{ fps: number; frames: string }>("get_spectrum", { path, start: index * CHUNK_SECONDS })
         .then(({ fps, frames }) => ({ fps, levels: Uint8Array.from(atob(frames), (char) => char.charCodeAt(0)) }))

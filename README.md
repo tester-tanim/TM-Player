@@ -1,6 +1,6 @@
 # TM Player
 
-> A modern Windows media player for local video, audio, and YouTube links.
+> A modern Windows media player for local video and audio, and network streams.
 
 Built with **Tauri 2**, **React**, **TypeScript**, and **Rust**, TM Player uses
 libmpv for playback in a lightweight desktop app.
@@ -39,10 +39,10 @@ may warn on first run because the installers are not Authenticode-signed.
 | 🎶 | **Visualizer and lyrics** | Songs play inside a rainbow ring of 180 bars that follows the music's frequencies, with the cover art in the middle. Synced lyrics show from a `.lrc` file next to the song (same name). |
 | 📱 | **Phone remote** | Optional, off by default: control playback from a phone on the same Wi-Fi with a PIN (Settings → Phone remote). |
 | 🎧 | **Audio details** | Show title, artist, album, and embedded cover art while playing audio. |
-| 🌐 | **YouTube** | Open public HTTPS video and Shorts links. The bundled yt-dlp resolves streams for playback in libmpv. |
+| 🌐 | **Network stream** | Paste any link, as in VLC: video and audio files, internet radio, live streams, `.m3u` and `.pls` playlists, RTSP and RTMP, and pages from YouTube and other video sites. |
 | 🎨 | **Themes** | Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Saved between sessions. |
 | 🔄 | **Auto-updates** | Checks GitHub Releases on startup and every 6 hours; install with one click from the in-app banner. |
-| 📴 | **Offline-friendly** | Local media playback does not require an internet connection. YouTube playback does. |
+| 📴 | **Offline-friendly** | Local media playback does not require an internet connection. Network streams do. |
 
 On-screen messages confirm volume, seek, speed, shuffle, and repeat changes, and
 a title pill shows what is playing.
@@ -130,13 +130,21 @@ play/pause, seek, next/previous, volume and mute. The remote is off every time
 the app starts, every request needs the PIN, and it only works on your local
 network. Windows may ask you to allow the firewall prompt for private networks.
 
-## YouTube playback
+## Network streams
 
-Use the **YouTube** button to open a public HTTPS video or Shorts URL. The app
-uses the bundled
-[yt-dlp Windows release](https://github.com/yt-dlp/yt-dlp) to resolve streams,
-then plays them through libmpv. Video is selected up to 1080p when available;
-the actual quality depends on the formats offered for that video.
+Use the **Network stream** button and paste a link:
+
+- A direct link to a video or audio file, internet radio or a live stream
+  (`http`, `https`, `rtsp`, `rtmp`, `rtp`, `udp`, `mms`, `ftp`, `srt`) plays
+  straight through libmpv.
+- A playlist link (`.m3u`, `.pls`) fills the queue, so next and previous switch
+  between its entries. Entries that do not answer are passed over.
+- A web page, such as a YouTube video, is resolved with the bundled
+  [yt-dlp Windows release](https://github.com/yt-dlp/yt-dlp). Video is selected
+  up to 1080p when available. A page that lists several videos plays the first.
+
+Links you play appear in **Recently played**, except links that contain a user
+name or password. The audio ring does not move for network streams.
 
 ## Subtitles
 
