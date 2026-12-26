@@ -76,6 +76,12 @@ Press `?` in the app to see this list.
 | `J` / `K` | Sound 0.1 s earlier / later |
 | `,` / `.` | Previous / next video frame |
 
+## Licence
+
+TM Player is free software under the [GNU General Public License, version 3](LICENSE).
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists the software it includes and
+where to get its source code.
+
 ## Windows development
 
 ### Prerequisites

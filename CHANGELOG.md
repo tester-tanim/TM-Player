@@ -2,6 +2,11 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.9.2
+
+- **Free and open source:** TM Player now has the GPL-3.0 licence. The licence and the list of third-party software are installed with the app.
+- Nothing else changes in how the app works.
+
 ## v0.9.1
 
 - **Bigger Settings window:** every page now fits without scrolling.

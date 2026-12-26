@@ -1,4 +1,8 @@
 @import "tailwindcss";
+/* Tailwind reads the whole project for class names; these files must not add styles to the app. */
+@source not "../docs";
+@source not "../LICENSE";
+@source not "../THIRD-PARTY-NOTICES.md";
 
 :root {
   font-family: Inter, "Segoe UI", sans-serif;
