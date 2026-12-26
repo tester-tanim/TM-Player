@@ -387,7 +387,7 @@ impl MediaPlayer {
         let mpv = Mpv::with_initializer(|init| {
             init.set_property("audio-display", "embedded-first")?;
             init.set_property("hwdec", "auto-safe")?;
-            // Pages are resolved with the bundled yt-dlp, not with whatever this PC has installed.
+            // Pages are resolved with the player's own yt-dlp, not with whatever this PC has installed.
             init.set_property("ytdl", false)?;
             init.set_property("volume-max", MAX_VOLUME)?;
             init.set_property("volume", 70.0)?;
@@ -1443,7 +1443,7 @@ fn run_yt_dlp_stream_query(
             .arg("--no-simulate");
     }
     command.arg(url.as_str());
-    run_command_with_timeout(&mut command, YT_DLP_TIMEOUT, "the bundled yt-dlp helper")
+    run_command_with_timeout(&mut command, YT_DLP_TIMEOUT, "the YouTube helper")
 }
 
 /// What to tell the viewer when yt-dlp gives up: its error without the developer detail.
@@ -1470,6 +1470,7 @@ fn page_error(stderr: &str) -> String {
 }
 
 pub fn resolve_page_stream(
+    yt_dlp: &Path,
     input: &str,
     fetch_accent: bool,
 ) -> Result<ResolvedStream, String> {
@@ -1478,7 +1479,6 @@ pub fn resolve_page_stream(
         return Err(INVALID_LINK.to_string());
     }
     let is_youtube = is_youtube_video_url(input);
-    let yt_dlp = find_bundled_yt_dlp()?;
     let temp_dir = if fetch_accent {
         let capture_id = ARTWORK_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!(
@@ -1495,7 +1495,7 @@ pub fn resolve_page_stream(
     let result = (|| {
         // Fast path skips unused DASH/HLS manifests and translated subtitle fetches.
         let mut output = run_yt_dlp_stream_query(
-            &yt_dlp,
+            yt_dlp,
             &url,
             temp_dir.as_deref(),
             "youtube:skip=dash,hls,translated_subs",
@@ -1503,7 +1503,7 @@ pub fn resolve_page_stream(
         // Retry without skipping DASH/HLS so live streams or manifest-only videos still play.
         if is_youtube && !output.status.success() {
             output = run_yt_dlp_stream_query(
-                &yt_dlp,
+                yt_dlp,
                 &url,
                 temp_dir.as_deref(),
                 "youtube:skip=translated_subs",
@@ -1540,9 +1540,8 @@ pub fn resolve_page_stream(
     result
 }
 
-pub fn youtube_artwork_accent(input: &str) -> Result<Option<String>, String> {
+pub fn youtube_artwork_accent(yt_dlp: &Path, input: &str) -> Result<Option<String>, String> {
     let url = validate_youtube_url(input)?;
-    let yt_dlp = find_bundled_yt_dlp()?;
     let capture_id = ARTWORK_CAPTURE_ID.fetch_add(1, Ordering::Relaxed);
     let directory = std::env::temp_dir().join(format!(
         "tm-player-youtube-artwork-{}-{capture_id}",
@@ -1553,7 +1552,7 @@ pub fn youtube_artwork_accent(input: &str) -> Result<Option<String>, String> {
 
     let result = (|| {
         let output_template = directory.join("thumbnail.%(ext)s");
-        let mut command = configure_yt_dlp_command(&yt_dlp);
+        let mut command = configure_yt_dlp_command(yt_dlp);
         command
             .args([
                 "--skip-download",
@@ -1680,25 +1679,6 @@ fn validate_youtube_url(input: &str) -> Result<Url, String> {
 
 pub fn is_youtube_video_url(input: &str) -> bool {
     validate_youtube_url(input).is_ok()
-}
-
-fn find_bundled_yt_dlp() -> Result<PathBuf, String> {
-    let executable =
-        std::env::current_exe().map_err(|error| format!("Could not locate TM Player: {error}"))?;
-    let directory = executable
-        .parent()
-        .ok_or_else(|| "Could not locate the TM Player application directory.".to_string())?;
-    let candidates = [
-        directory.join("yt-dlp").join("yt-dlp.exe"),
-        directory.join("resources").join("yt-dlp").join("yt-dlp.exe"),
-        directory.join("yt-dlp.exe"),
-        directory.join("resources").join("yt-dlp.exe"),
-    ];
-
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| "The bundled yt-dlp.exe helper is missing. Reinstall TM Player.".to_string())
 }
 
 #[cfg(test)]

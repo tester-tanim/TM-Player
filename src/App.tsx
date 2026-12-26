@@ -131,6 +131,8 @@ const MAX_VOLUME = 200;
 const NIGHT_KEY = "tm-player-night-mode";
 const VOLUME_KEY = "tm-player-volume";
 const AUDIO_DEVICE_KEY = "tm-player-audio-device";
+const HELPER_ASKED_KEY = "tm-player-youtube-asked";
+const HELPER_MESSAGE = "Downloading YouTube support (about 19 MB)…";
 const EQ_KEY = "tm-player-eq";
 const EQ_BANDS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 const EQ_PRESETS: { name: string; gains: number[] }[] = [
@@ -270,7 +272,7 @@ type Theme =
   | "light"
   | "adaptive";
 
-type SettingsSection = "appearance" | "audio" | "remote" | "shortcuts" | "updates" | "about";
+type SettingsSection = "appearance" | "audio" | "youtube" | "remote" | "shortcuts" | "updates" | "about";
 type RemoteInfo = { url: string; pin: string; port: number };
 type UpdateStatus = "idle" | "checking" | "available" | "downloading" | "ready" | "uptodate" | "error";
 
@@ -278,6 +280,7 @@ const THEME_STORAGE_KEY = "tm-player-theme";
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
   { id: "audio", label: "Audio & equalizer" },
+  { id: "youtube", label: "YouTube support" },
   { id: "remote", label: "Phone remote" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
   { id: "updates", label: "Updates" },
@@ -517,6 +520,12 @@ export default function App() {
   const [audioDelay, setAudioDelay] = useState(0);
   const [audioDevice, setAudioDevice] = useState<string>(() => readJson(AUDIO_DEVICE_KEY, "auto"));
   const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
+  const [helperDownloading, setHelperDownloading] = useState(false);
+  const [helperInstalled, setHelperInstalled] = useState<boolean | null>(null);
+  const [helperInstalling, setHelperInstalling] = useState(false);
+  const [helperError, setHelperError] = useState("");
+  const [helperAsked, setHelperAsked] = useState<boolean>(() => readJson(HELPER_ASKED_KEY, false));
+  const [helperPromptReady, setHelperPromptReady] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<{ title: string | null; artist: string | null; album: string | null }>({
     title: null,
     artist: null,
@@ -541,6 +550,8 @@ export default function App() {
   const hasVisualRef = useRef(true);
   const subDelayRef = useRef(0);
   const audioDelayRef = useRef(0);
+  const helperPromptRef = useRef(false);
+  const helperInstallingRef = useRef(false);
   const osdTimerRef = useRef(0);
   const osdKeyRef = useRef(0);
   const pendingResumeRef = useRef<number | null>(null);
@@ -614,6 +625,31 @@ export default function App() {
     if (!isTauri()) return;
     void invoke("set_night_mode", { enabled: nightMode }).catch((reason: unknown) => setError(String(reason)));
   }, [nightMode]);
+
+  // Waits a moment before asking, so a file opened from Explorer is not covered.
+  useEffect(() => {
+    if (!isTauri()) return;
+    void invoke<boolean>("helper_installed")
+      .then(setHelperInstalled)
+      .catch((reason: unknown) => setError(String(reason)));
+    const timer = window.setTimeout(() => setHelperPromptReady(true), 800);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  // Downloading yt-dlp takes a while.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    let active = true;
+    void listen<boolean>("helper-download", (event) => setHelperDownloading(event.payload)).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   // The player starts at its own volume until told the saved one.
   useEffect(() => {
@@ -1610,7 +1646,10 @@ export default function App() {
         }
       }
       if (event.key === "Escape") {
-        if (streamDialogOpen && !streamingRef.current) {
+        if (helperPromptRef.current) {
+          event.preventDefault();
+          if (!helperInstallingRef.current) answerHelperPrompt();
+        } else if (streamDialogOpen && !streamingRef.current) {
           event.preventDefault();
           setStreamDialogOpen(false);
         } else if (settingsOpen) {
@@ -1628,10 +1667,13 @@ export default function App() {
         } else if (activePopoverRef.current) {
           event.preventDefault();
           setActivePopover(null);
+        } else {
+          // Nothing is open over the player, so Esc leaves fullscreen.
+          void exitFullscreen();
         }
         return;
       }
-      if (settingsOpen || streamDialogOpen || libraryOpenRef.current) return;
+      if (settingsOpen || streamDialogOpen || libraryOpenRef.current || helperPromptRef.current) return;
       revealHud();
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
@@ -2107,6 +2149,28 @@ export default function App() {
     }
   }
 
+  /** The first-run question is asked once. */
+  function answerHelperPrompt() {
+    setHelperAsked(true);
+    writeJson(HELPER_ASKED_KEY, true);
+  }
+
+  async function installHelper() {
+    helperInstallingRef.current = true;
+    setHelperInstalling(true);
+    setHelperError("");
+    try {
+      await invoke("install_helper");
+      setHelperInstalled(true);
+      answerHelperPrompt();
+    } catch (reason) {
+      setHelperError(String(reason));
+    } finally {
+      helperInstallingRef.current = false;
+      setHelperInstalling(false);
+    }
+  }
+
   async function toggleFullscreen() {
     try {
       if (appWindow) {
@@ -2115,6 +2179,19 @@ export default function App() {
         await document.exitFullscreen();
       } else {
         await document.documentElement.requestFullscreen();
+      }
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  /** Unlike F, this never goes into fullscreen. */
+  async function exitFullscreen() {
+    try {
+      if (appWindow) {
+        if (await appWindow.isFullscreen()) await appWindow.setFullscreen(false);
+      } else if (document.fullscreenElement) {
+        await document.exitFullscreen();
       }
     } catch (reason) {
       setError(String(reason));
@@ -2137,6 +2214,11 @@ export default function App() {
   const subtitleTracks = tracks.filter((track) => track.track_type === "sub");
   const hasSelectableTracks = audioTracks.length > 0 || subtitleTracks.length > 0;
   const showDock = !file || paused || ended || hudVisible || dockHovered || Boolean(activePopover) || scrubbing;
+  const showHelperPrompt =
+    helperPromptReady && helperInstalled === false && !helperAsked &&
+    !file && !mediaLoading && !settingsOpen && !streamDialogOpen && !libraryOpen;
+  helperPromptRef.current = showHelperPrompt;
+
   const visibleSettingsSections = SETTINGS_SECTIONS.filter((section) =>
     section.label.toLowerCase().includes(settingsSearch.trim().toLowerCase()),
   );
@@ -2338,7 +2420,7 @@ export default function App() {
         {mediaLoading && (
           <div className="media-loading" role="status">
             <span className="media-loading-spinner" aria-hidden="true" />
-            <span>Opening media…</span>
+            <span>{helperDownloading ? HELPER_MESSAGE : "Opening media…"}</span>
           </div>
         )}
         {miniMode && (
@@ -2667,9 +2749,10 @@ export default function App() {
                 value={streamUrl}
                 onChange={(event) => setStreamUrl(event.currentTarget.value)}
               />
-              <p className="stream-help">
-                Video and audio links, internet radio, live streams, playlists (.m3u, .pls), RTSP, RTMP, and pages
-                from YouTube and other video sites.
+              <p className="stream-help" role="status">
+                {helperDownloading
+                  ? HELPER_MESSAGE
+                  : "Video and audio links, internet radio, live streams, playlists (.m3u, .pls), RTSP, RTMP, and pages from YouTube and other video sites."}
               </p>
               {streamError && <p className="stream-error" role="alert">{streamError}</p>}
               <div className="stream-actions">
@@ -2686,6 +2769,30 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        )}
+
+        {showHelperPrompt && (
+          <div className="stream-dialog-overlay">
+            <div className="stream-dialog" role="dialog" aria-modal="true" aria-labelledby="helper-prompt-title">
+              <div className="panel-heading">
+                <strong id="helper-prompt-title">Add YouTube support?</strong>
+              </div>
+              <p className="stream-help" role="status">
+                {helperInstalling
+                  ? HELPER_MESSAGE
+                  : "To play YouTube and other video web pages, TM Player needs yt-dlp, a free add-on of about 19 MB. Your own files and direct links work without it. You can also add it later in Settings → YouTube support."}
+              </p>
+              {helperError && <p className="stream-error" role="alert">{helperError}</p>}
+              <div className="stream-actions">
+                <button className="stream-cancel" type="button" onClick={answerHelperPrompt} disabled={helperInstalling}>
+                  Not now
+                </button>
+                <button className="open-button stream-submit" type="button" onClick={() => void installHelper()} disabled={helperInstalling}>
+                  {helperInstalling ? "Installing…" : "Install"}
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
@@ -3000,6 +3107,7 @@ export default function App() {
                       <div className="settings-detail-row"><span>Previous / next chapter</span><kbd>Shift + ← / →</kbd></div>
                       <div className="settings-detail-row"><span>Volume (up to 200%)</span><kbd>↑ / ↓</kbd></div>
                       <div className="settings-detail-row"><span>Mute / fullscreen</span><kbd>M / F</kbd></div>
+                      <div className="settings-detail-row"><span>Close a menu, or leave fullscreen</span><kbd>Esc</kbd></div>
                       <div className="settings-detail-row"><span>Next / previous</span><kbd>N / P</kbd></div>
                       <div className="settings-detail-row"><span>Speed down / up</span><kbd>[ / ]</kbd></div>
                       <div className="settings-detail-row"><span>Jump to 0–90%</span><kbd>0 – 9</kbd></div>
@@ -3013,6 +3121,33 @@ export default function App() {
                       <div className="settings-detail-row"><span>Play, pause, previous, next</span><kbd>Media keys</kbd></div>
                       <div className="settings-detail-row"><span>This list</span><kbd>?</kbd></div>
                     </div>
+                  </section>
+                )}
+
+                {settingsSection === "youtube" && (
+                  <section aria-labelledby="youtube-heading">
+                    <h2 id="youtube-heading">YouTube support</h2>
+                    <p className="settings-description">
+                      Plays YouTube and other video web pages, using the free add-on yt-dlp. Your own files and direct links work without it.
+                    </p>
+                    <div className="about-diagnostic-row night-mode-row">
+                      <div>
+                        <strong>{helperInstalled ? "Installed" : "Not installed"}</strong>
+                        <p role="status">
+                          {helperInstalling || helperDownloading
+                            ? HELPER_MESSAGE
+                            : helperInstalled
+                              ? "Web page links are ready to play. It updates itself when a page stops working."
+                              : "A one-time download of about 19 MB."}
+                        </p>
+                      </div>
+                      {!helperInstalled && (
+                        <button className="about-secondary-button" onClick={() => void installHelper()} disabled={helperInstalling}>
+                          {helperInstalling ? "Installing…" : "Install"}
+                        </button>
+                      )}
+                    </div>
+                    {helperError && <p className="stream-error" role="alert">{helperError}</p>}
                   </section>
                 )}
 

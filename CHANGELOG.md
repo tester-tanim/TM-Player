@@ -2,6 +2,12 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.9.0
+
+- **Smaller download:** the setup.exe is about a third smaller.
+- **YouTube support is now optional:** TM Player asks whether to add it (about 19 MB), and you can add it later in Settings → YouTube support. **If you play YouTube links, click Install once after this update.** It fetches a newer version by itself when a page stops working.
+- **Esc leaves full screen.** If a menu or Settings is open, the first press closes it.
+
 ## v0.8.0
 
 - **Volume is remembered:** the app opens at your last volume. A boost above 100% comes back as 100%.

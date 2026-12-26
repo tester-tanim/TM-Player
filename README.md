@@ -40,7 +40,7 @@ may warn on first run because the installers are not Authenticode-signed.
 | 🎶 | **Visualizer and lyrics** | Songs play inside a ring of dashed spikes that follows the music's frequencies, with the cover art in the middle. Synced lyrics show from a `.lrc` file next to the song (same name). |
 | 📱 | **Phone remote** | Optional, off by default: control playback from a phone on the same Wi-Fi with a PIN (Settings → Phone remote). |
 | 🎧 | **Audio details** | Show title, artist, album, and embedded cover art while playing audio. |
-| 🌐 | **Network stream** | Paste any link, as in VLC: video and audio files, internet radio, live streams, `.m3u` and `.pls` playlists, RTSP and RTMP, and pages from YouTube and other video sites. |
+| 🌐 | **Network stream** | Paste any link, as in VLC: video and audio files, internet radio, live streams, `.m3u` and `.pls` playlists, RTSP and RTMP, and, with the optional YouTube support, pages from YouTube and other video sites. |
 | 🎨 | **Themes** | Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Saved between sessions. |
 | 🔄 | **Auto-updates** | Checks GitHub Releases on startup and every 6 hours; install with one click from the in-app banner. |
 | 📴 | **Offline-friendly** | Local media playback does not require an internet connection. Network streams do. |
@@ -63,6 +63,7 @@ Press `?` in the app to see this list.
 | `←` / `→` | Seek 10 seconds |
 | `↑` / `↓` or mouse wheel | Volume |
 | `M` / `F` | Mute / fullscreen |
+| `Esc` | Close a menu, or leave fullscreen |
 | `N` / `P` | Next / previous track |
 | `[` / `]` | Slower / faster |
 | `0`–`9` | Jump to 0–90% of the media |
@@ -83,8 +84,9 @@ Press `?` in the app to see this list.
 - Rust stable with the `x86_64-pc-windows-msvc` toolchain
 - Visual Studio 2022 Build Tools with **Desktop development with C++**
 
-The repository includes the native libmpv files and yt-dlp used by the app.
-You do not need to install yt-dlp separately.
+The repository includes the native libmpv files used by the app. yt-dlp is not
+in the repository or the installer; TM Player downloads it if you choose to add
+YouTube support.
 
 `mpv-dev/libmpv-2.dll` (about 121 MB) is stored with
 [Git LFS](https://git-lfs.com), so install Git LFS (`git lfs install`) before
@@ -142,9 +144,16 @@ Use the **Network stream** button and paste a link:
   straight through libmpv.
 - A playlist link (`.m3u`, `.pls`) fills the queue, so next and previous switch
   between its entries. Entries that do not answer are passed over.
-- A web page, such as a YouTube video, is resolved with the bundled
-  [yt-dlp Windows release](https://github.com/yt-dlp/yt-dlp). Video is selected
-  up to 1080p when available. A page that lists several videos plays the first.
+- A web page, such as a YouTube video, is resolved with
+  [yt-dlp](https://github.com/yt-dlp/yt-dlp). Video is selected up to 1080p when
+  available. A page that lists several videos plays the first.
+
+yt-dlp is not part of the installer, to keep it small. TM Player asks on first
+run whether to add it, and it can be added later in **Settings → YouTube
+support**. It is downloaded (about 19 MB) from its official GitHub releases,
+checked against the published checksum, and kept in
+`%LOCALAPPDATA%\com.tmplayer.app`. If a page stops working, TM Player looks for a
+newer yt-dlp and tries again.
 
 Links you play appear in **Recently played**, except links that contain a user
 name or password. The audio ring does not move for network streams.

@@ -43,8 +43,12 @@
       "icons/icon.icns"
     ],
     "resources": {
-      "../mpv-dev/libmpv-2.dll": "libmpv-2.dll",
-      "resources/yt-dlp": "resources/yt-dlp"
+      "../mpv-dev/libmpv-2.dll": "libmpv-2.dll"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "./nsis/hooks.nsh"
+      }
     },
     "createUpdaterArtifacts": true,
     "fileAssociations": [

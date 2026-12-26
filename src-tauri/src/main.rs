@@ -4,6 +4,7 @@ mod media;
 mod media_session;
 mod remote;
 mod spectrum;
+mod ytdlp;
 
 use media::{
     current_unix_secs, is_youtube_video_url, probe_stream, resolve_page_stream,
@@ -16,6 +17,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
+use ytdlp::YtDlp;
+
+const HELPER_MISSING: &str =
+    "YouTube support is not installed. Add it in Settings → YouTube support.";
 
 struct AppState {
     remote: remote::RemoteServer,
@@ -24,6 +29,7 @@ struct AppState {
     latest_load_id: Arc<AtomicU64>,
     initial_file: Mutex<Option<String>>,
     stream_cache: Arc<Mutex<HashMap<String, ResolvedStream>>>,
+    yt_dlp: Arc<YtDlp>,
 }
 
 #[derive(Serialize, Default)]
@@ -140,6 +146,8 @@ fn main() {
             frame_step,
             list_audio_devices,
             set_audio_device,
+            helper_installed,
+            install_helper,
             set_equalizer,
             set_ab_loop,
             get_chapters,
@@ -168,6 +176,14 @@ fn main() {
             #[cfg(not(windows))]
             let window_id = None;
 
+            let handle = app.handle().clone();
+            let yt_dlp = YtDlp::new(
+                app.path().app_local_data_dir()?.join("yt-dlp"),
+                move |downloading| {
+                    let _ = handle.emit("helper-download", downloading);
+                },
+            );
+
             app.manage(AppState {
                 remote: remote::RemoteServer::default(),
                 media_session: Default::default(),
@@ -175,6 +191,7 @@ fn main() {
                 latest_load_id: Arc::new(AtomicU64::new(0)),
                 initial_file: Mutex::new(find_initial_cli_file()),
                 stream_cache: Arc::new(Mutex::new(HashMap::new())),
+                yt_dlp,
             });
             Ok(())
         })
@@ -269,6 +286,7 @@ async fn open_stream(
     let player = Arc::clone(&state.player);
     let latest_load_id = Arc::clone(&state.latest_load_id);
     let stream_cache = Arc::clone(&state.stream_cache);
+    let yt_dlp = Arc::clone(&state.yt_dlp);
     let bypass_cache = bypass_cache.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let url = validate_stream_url(&url)?;
@@ -292,7 +310,9 @@ async fn open_stream(
         let page = match cached {
             Some(mut entry) => {
                 if fetch_accent && !entry.accent_attempted {
-                    entry.accent = youtube_artwork_accent(&url).ok().flatten();
+                    entry.accent = yt_dlp
+                        .installed()
+                        .and_then(|tool| youtube_artwork_accent(&tool, &url).ok().flatten());
                     entry.accent_attempted = true;
                     if let Ok(mut cache) = stream_cache.lock() {
                         store_cached_stream(&mut cache, url.clone(), entry.clone());
@@ -301,6 +321,8 @@ async fn open_stream(
                 Some(entry)
             }
             None => {
+                // Why mpv could not read the link, if it could not.
+                let mut unreadable = None;
                 // YouTube links are always pages, so there is no point probing them.
                 let needs_resolving = is_youtube_video_url(&url)
                     || match probe_stream(&url, superseded)? {
@@ -319,15 +341,35 @@ async fn open_stream(
                             if !url.starts_with("http") {
                                 return Err(format!("Could not play this link: {reason}."));
                             }
+                            unreadable = Some(reason);
                             true
                         }
                     };
                 if needs_resolving {
-                    let mut resolved = resolve_page_stream(&url, fetch_accent)?;
+                    // Nothing is downloaded unless the viewer chose to add it.
+                    let Some(mut tool) = yt_dlp.installed() else {
+                        return Err(match unreadable {
+                            None => HELPER_MISSING.to_string(),
+                            Some(reason) => format!(
+                                "Could not play this link: {reason}. If it is a video web page, add YouTube support in Settings → YouTube support."
+                            ),
+                        });
+                    };
+                    let mut resolved = match resolve_page_stream(&tool, &url, fetch_accent) {
+                        Ok(resolved) => resolved,
+                        // Sites change often, so a newer yt-dlp may already handle this page.
+                        Err(error) => match yt_dlp.update(superseded) {
+                            Some(newer) => {
+                                tool = newer;
+                                resolve_page_stream(&tool, &url, fetch_accent)?
+                            }
+                            None => return Err(error),
+                        },
+                    };
                     let mut answers = resolved.answers(superseded);
                     // A second request usually gets addresses that work.
                     if !answers && !superseded() {
-                        resolved = resolve_page_stream(&url, fetch_accent)?;
+                        resolved = resolve_page_stream(&tool, &url, fetch_accent)?;
                         answers = resolved.answers(superseded);
                     }
                     if answers {
@@ -380,6 +422,19 @@ async fn open_stream(
 }
 
 #[tauri::command]
+fn helper_installed(state: tauri::State<'_, AppState>) -> bool {
+    state.yt_dlp.installed().is_some()
+}
+
+#[tauri::command]
+async fn install_helper(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let yt_dlp = Arc::clone(&state.yt_dlp);
+    tauri::async_runtime::spawn_blocking(move || yt_dlp.install())
+        .await
+        .map_err(|error| format!("Installing YouTube support failed: {error}"))?
+}
+
+#[tauri::command]
 async fn get_audio_artwork(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
     let player = Arc::clone(&state.player);
     tauri::async_runtime::spawn_blocking(move || {
@@ -420,9 +475,13 @@ async fn get_adaptive_accent(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
     let player = Arc::clone(&state.player);
+    let yt_dlp = Arc::clone(&state.yt_dlp);
     tauri::async_runtime::spawn_blocking(move || {
         if is_youtube_video_url(&source) {
-            return youtube_artwork_accent(&source);
+            return match yt_dlp.installed() {
+                Some(tool) => youtube_artwork_accent(&tool, &source),
+                None => Ok(None),
+            };
         }
         let screenshot_path = {
             let guard = player
