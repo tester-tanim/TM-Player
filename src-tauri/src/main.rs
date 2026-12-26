@@ -7,8 +7,8 @@ mod spectrum;
 
 use media::{
     current_unix_secs, is_youtube_video_url, probe_stream, resolve_page_stream,
-    store_cached_stream, validate_stream_url, youtube_artwork_accent, Chapter, MediaPlayer,
-    PlaybackState, PlaylistEntry, ResolvedStream, StreamProbe,
+    store_cached_stream, validate_stream_url, youtube_artwork_accent, AudioDevice, Chapter,
+    MediaPlayer, PlaybackState, PlaylistEntry, ResolvedStream, StreamProbe,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -136,6 +136,10 @@ fn main() {
             set_audio_track,
             set_subtitle_track,
             set_subtitle_delay,
+            set_audio_delay,
+            frame_step,
+            list_audio_devices,
+            set_audio_device,
             set_equalizer,
             set_ab_loop,
             get_chapters,
@@ -584,6 +588,63 @@ async fn set_subtitle_delay(
     })
     .await
     .map_err(|error| format!("Subtitle delay update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_audio_delay(
+    seconds: f64,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_audio_delay(seconds)
+    })
+    .await
+    .map_err(|error| format!("Audio delay update failed: {error}"))?
+}
+
+#[tauri::command]
+async fn frame_step(back: bool, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .frame_step(back)
+    })
+    .await
+    .map_err(|error| format!("Frame step failed: {error}"))?
+}
+
+#[tauri::command]
+async fn list_audio_devices(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<AudioDevice>, String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .audio_devices())
+    })
+    .await
+    .map_err(|error| format!("Sound output lookup failed: {error}"))?
+}
+
+#[tauri::command]
+async fn set_audio_device(name: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let player = Arc::clone(&state.player);
+    tauri::async_runtime::spawn_blocking(move || {
+        player
+            .lock()
+            .map_err(|_| "media player lock failed".to_string())?
+            .set_audio_device(&name)
+    })
+    .await
+    .map_err(|error| format!("Sound output change failed: {error}"))?
 }
 
 #[tauri::command]

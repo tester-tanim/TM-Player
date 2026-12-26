@@ -2,6 +2,14 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.8.0
+
+- **Volume is remembered:** the app opens at your last volume. A boost above 100% comes back as 100%.
+- **Sound output:** pick speakers or headphones in Settings → Audio & equalizer. If the device you picked is not connected, the system default is used.
+- **Audio delay:** move the sound earlier or later with `J` / `K`, or in the audio and subtitle menu.
+- **Frame by frame:** step through a video with the `,` and `.` keys.
+- The settings page “Audio equalizer” is now called “Audio & equalizer”.
+
 ## v0.7.2
 
 - Settings: the text in the search box is no longer cut off.

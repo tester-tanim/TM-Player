@@ -995,6 +995,29 @@ kbd {
   border: 1px solid var(--panel-border);
   border-radius: 8px;
 }
+.output-box {
+  display: grid;
+  gap: 7px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+}
+.output-box strong { font-size: 11px; font-weight: 600; }
+/* color-scheme keeps the dropdown list readable against its own background. */
+.output-box select {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  color: inherit;
+  background: var(--surface);
+  font-size: 10px;
+  color-scheme: dark;
+}
+:root[data-theme="light"] .output-box select { color-scheme: light; }
 .about-copy-status { margin: 8px 0 0; color: var(--muted); font-size: 10px; }
 .about-credit {
   margin-top: auto;
@@ -1549,6 +1572,7 @@ kbd {
 
 /* ---------- Tools, A-B loop, mini player ---------- */
 .tools-popover { min-width: 230px; max-height: min(440px, calc(100vh - 180px)); }
+.tracks-popover { max-height: min(440px, calc(100vh - 180px)); }
 .chip-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 8px 8px; }
 .ab-marker {
   position: absolute;

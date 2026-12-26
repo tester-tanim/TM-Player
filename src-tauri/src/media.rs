@@ -141,8 +141,16 @@ pub struct Chapter {
     title: String,
 }
 
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    name: String,
+    description: String,
+}
+
 pub struct MediaPlayer {
     mpv: Mpv,
+    /// The sound output the viewer chose, used whenever it is plugged in.
+    audio_device: String,
     expected_entry_id: Option<i64>,
     ended: bool,
     last_error: Option<String>,
@@ -395,11 +403,13 @@ impl MediaPlayer {
             last_error: None,
             eq_filter: String::new(),
             night_mode: false,
+            audio_device: "auto".to_string(),
         })
     }
 
     pub fn open(&mut self, path: &str) -> Result<(), libmpv::Error> {
         self.drain_events();
+        self.follow_audio_device();
         let entry_id = self.load_file(path, &[])?;
         self.expected_entry_id = entry_id;
         self.ended = false;
@@ -413,6 +423,7 @@ impl MediaPlayer {
         stream: ResolvedStream,
     ) -> Result<(), libmpv::Error> {
         self.drain_events();
+        self.follow_audio_device();
         let mut options = Vec::new();
         if let Some(audio) = stream.audio_url.as_deref() {
             options.push(("audio-file", audio));
@@ -757,6 +768,74 @@ impl MediaPlayer {
 
         self.mpv
             .set_property("speed", speed)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The system default ("auto") and every output that is plugged in.
+    pub fn audio_devices(&self) -> Vec<AudioDevice> {
+        let count: i64 = self.mpv.get_property("audio-device-list/count").unwrap_or(0);
+        (0..count)
+            .filter_map(|index| {
+                let name: String = self
+                    .mpv
+                    .get_property(&format!("audio-device-list/{index}/name"))
+                    .ok()?;
+                // mpv also lists other ways of reaching the same outputs.
+                if name != "auto" && !name.starts_with("wasapi/") {
+                    return None;
+                }
+                let description = self
+                    .mpv
+                    .get_property(&format!("audio-device-list/{index}/description"))
+                    .unwrap_or_else(|_| name.clone());
+                Some(AudioDevice { name, description })
+            })
+            .collect()
+    }
+
+    pub fn set_audio_device(&mut self, name: &str) -> Result<(), String> {
+        self.audio_device = name.to_string();
+        let target = self.usable_audio_device();
+        self.mpv
+            .set_property("audio-device", target.as_str())
+            .map_err(|error| error.to_string())
+    }
+
+    /// The chosen output, or the system default while it is unplugged: mpv would
+    /// otherwise play without sound.
+    fn usable_audio_device(&self) -> String {
+        let chosen = &self.audio_device;
+        if chosen != "auto" && self.audio_devices().iter().any(|device| &device.name == chosen) {
+            chosen.clone()
+        } else {
+            "auto".to_string()
+        }
+    }
+
+    /// Devices come and go, so the choice is checked again before each file.
+    fn follow_audio_device(&self) {
+        if self.audio_device != "auto" {
+            let _ = self
+                .mpv
+                .set_property("audio-device", self.usable_audio_device().as_str());
+        }
+    }
+
+    /// Positive values make the sound later, negative ones earlier.
+    pub fn set_audio_delay(&mut self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() || !(-60.0..=60.0).contains(&seconds) {
+            return Err("Audio delay must be between -60 and 60 seconds".to_string());
+        }
+
+        self.mpv
+            .set_property("audio-delay", seconds)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Shows the next or the previous picture and stays paused on it.
+    pub fn frame_step(&mut self, back: bool) -> Result<(), String> {
+        let command = if back { "frame-back-step" } else { "frame-step" };
+        self.run_command(&[command])
             .map_err(|error| error.to_string())
     }
 
@@ -1705,6 +1784,7 @@ mod tests {
             last_error: None,
             eq_filter: String::new(),
             night_mode: false,
+            audio_device: "auto".to_string(),
         };
         player.set_night_mode(night_mode).expect("filters apply");
         let meter = "@meter:lavfi=[astats=metadata=1:reset=1]";
@@ -1780,6 +1860,7 @@ mod tests {
             last_error: None,
             eq_filter: String::new(),
             night_mode: false,
+            audio_device: "auto".to_string(),
         };
         player.open(path.to_str().unwrap()).expect("opens");
         let video_tracks = wait_for(|| player.mpv.get_property::<String>("track-list/1/type").ok());
@@ -1795,6 +1876,34 @@ mod tests {
         assert_eq!(video_tracks, "video");
         assert!(picture_shown, "mpv selects the picture, as it does in the player");
         assert!(!has_visual);
+    }
+
+    #[test]
+    fn an_unplugged_output_falls_back_to_the_default_one() {
+        let mut player = MediaPlayer::new(None).expect("mpv initializes");
+        let devices = player.audio_devices();
+        assert_eq!(devices.first().map(|device| device.name.as_str()), Some("auto"));
+        let used = |player: &MediaPlayer| player.mpv.get_property::<String>("audio-device").unwrap();
+
+        player.set_audio_device("wasapi/{not-plugged-in}").expect("choice is kept");
+        assert_eq!(used(&player), "auto");
+        assert_eq!(player.audio_device, "wasapi/{not-plugged-in}");
+
+        // A build machine may have no sound card at all.
+        if let Some(device) = devices.get(1) {
+            player.set_audio_device(&device.name).expect("output is chosen");
+            assert_eq!(used(&player), device.name);
+        }
+    }
+
+    #[test]
+    fn audio_delay_is_limited_to_a_minute_either_way() {
+        let mut player = MediaPlayer::new(None).expect("mpv initializes");
+        player.set_audio_delay(-0.3).expect("earlier is accepted");
+        let delay = player.mpv.get_property::<f64>("audio-delay").unwrap();
+        assert!((delay + 0.3).abs() < 0.001, "delay was {delay}");
+        assert!(player.set_audio_delay(61.0).is_err());
+        assert!(player.set_audio_delay(f64::NAN).is_err());
     }
 
     #[test]
@@ -1820,6 +1929,7 @@ mod tests {
             last_error: None,
             eq_filter: String::new(),
             night_mode: false,
+            audio_device: "auto".to_string(),
         };
         let entry_id = player
             .load_file(

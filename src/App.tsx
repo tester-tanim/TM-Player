@@ -32,6 +32,7 @@ type StreamOpenResult = {
 };
 
 type QueueInfo = { items: string[]; index: number };
+type AudioDevice = { name: string; description: string };
 
 type PlaybackState = {
   position: number;
@@ -128,6 +129,8 @@ const OSD_DURATION_MS = 1100;
 // Above 100 the sound is amplified. Keep in step with MAX_VOLUME in media.rs.
 const MAX_VOLUME = 200;
 const NIGHT_KEY = "tm-player-night-mode";
+const VOLUME_KEY = "tm-player-volume";
+const AUDIO_DEVICE_KEY = "tm-player-audio-device";
 const EQ_KEY = "tm-player-eq";
 const EQ_BANDS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
 const EQ_PRESETS: { name: string; gains: number[] }[] = [
@@ -188,6 +191,25 @@ function urlLabel(link: string): string {
 
 function displayName(path: string, streamNames: Record<string, string>): string {
   return isStreamUrl(path) ? streamNames[path] ?? urlLabel(path) : fileStem(path);
+}
+
+/** The volume of last time. A boost is not carried over, so nothing starts out louder than 100%. */
+function savedVolume(): number {
+  const volume = readJson<number>(VOLUME_KEY, 70);
+  return Number.isFinite(volume) ? Math.max(0, Math.min(100, volume)) : 70;
+}
+
+/** The "earlier / later" control under the audio and subtitle tracks. */
+function DelayRow({ what, value, onChange }: { what: string; value: number; onChange: (next: number) => void }) {
+  return (
+    <div className="sub-delay-row">
+      <span>Delay</span>
+      <button onClick={() => onChange(value - 0.1)} aria-label={`${what} earlier`}>−</button>
+      <output>{value > 0 ? "+" : ""}{value.toFixed(1)}s</output>
+      <button onClick={() => onChange(value + 0.1)} aria-label={`${what} later`}>+</button>
+      <button className="sub-delay-reset" onClick={() => onChange(0)} disabled={value === 0}>Reset</button>
+    </div>
+  );
 }
 
 function isAudioPath(path: string): boolean {
@@ -255,7 +277,7 @@ type UpdateStatus = "idle" | "checking" | "available" | "downloading" | "ready" 
 const THEME_STORAGE_KEY = "tm-player-theme";
 const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "appearance", label: "Appearance" },
-  { id: "audio", label: "Audio equalizer" },
+  { id: "audio", label: "Audio & equalizer" },
   { id: "remote", label: "Phone remote" },
   { id: "shortcuts", label: "Keyboard shortcuts" },
   { id: "updates", label: "Updates" },
@@ -425,7 +447,7 @@ export default function App() {
   const [hasVisual, setHasVisual] = useState(true);
   const [speed, setSpeed] = useState(1);
   const [tracks, setTracks] = useState<MediaTrack[]>([]);
-  const [volume, setVolume] = useState(70);
+  const [volume, setVolume] = useState(savedVolume);
   const [muted, setMuted] = useState(false);
   const [scrubbing, setScrubbing] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
@@ -492,6 +514,9 @@ export default function App() {
   const sleepAfterTrackRef = useRef(false);
   const miniRestoreRef = useRef<{ maximized: boolean; width: number; height: number; onTop: boolean } | null>(null);
   const [subDelay, setSubDelay] = useState(0);
+  const [audioDelay, setAudioDelay] = useState(0);
+  const [audioDevice, setAudioDevice] = useState<string>(() => readJson(AUDIO_DEVICE_KEY, "auto"));
+  const [audioDevices, setAudioDevices] = useState<AudioDevice[]>([]);
   const [mediaInfo, setMediaInfo] = useState<{ title: string | null; artist: string | null; album: string | null }>({
     title: null,
     artist: null,
@@ -515,6 +540,7 @@ export default function App() {
   const mediaInfoRef = useRef<{ title: string | null }>({ title: null });
   const hasVisualRef = useRef(true);
   const subDelayRef = useRef(0);
+  const audioDelayRef = useRef(0);
   const osdTimerRef = useRef(0);
   const osdKeyRef = useRef(0);
   const pendingResumeRef = useRef<number | null>(null);
@@ -570,6 +596,7 @@ export default function App() {
   sleepAfterTrackRef.current = sleepAfterTrack;
   hasVisualRef.current = hasVisual;
   subDelayRef.current = subDelay;
+  audioDelayRef.current = audioDelay;
 
   useEffect(() => writeJson(SHUFFLE_KEY, shuffle), [shuffle]);
   useEffect(() => writeJson(REPEAT_KEY, repeat), [repeat]);
@@ -587,6 +614,26 @@ export default function App() {
     if (!isTauri()) return;
     void invoke("set_night_mode", { enabled: nightMode }).catch((reason: unknown) => setError(String(reason)));
   }, [nightMode]);
+
+  // The player starts at its own volume until told the saved one.
+  useEffect(() => {
+    if (!isTauri()) return;
+    void invoke("set_volume", { volume: volumeRef.current }).catch((reason: unknown) => setError(String(reason)));
+  }, []);
+
+  useEffect(() => {
+    writeJson(AUDIO_DEVICE_KEY, audioDevice);
+    if (!isTauri()) return;
+    void invoke("set_audio_device", { name: audioDevice }).catch((reason: unknown) => setError(String(reason)));
+  }, [audioDevice]);
+
+  // Looked up each time the page is shown, as headphones come and go.
+  useEffect(() => {
+    if (!isTauri() || !settingsOpen || settingsSection !== "audio") return;
+    void invoke<AudioDevice[]>("list_audio_devices")
+      .then(setAudioDevices)
+      .catch((reason: unknown) => setError(String(reason)));
+  }, [settingsOpen, settingsSection]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -923,6 +970,30 @@ export default function App() {
       void invoke("set_ab_loop", { a: null, b: null }).catch(() => {});
     }
   }, [file]);
+
+  async function changeAudioDelay(next: number) {
+    const bounded = Math.max(-60, Math.min(60, Math.round(next * 10) / 10));
+    audioDelayRef.current = bounded;
+    setAudioDelay(bounded);
+    try {
+      await invoke("set_audio_delay", { seconds: bounded });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function stepFrame(back: boolean) {
+    if (!fileRef.current || endedRef.current || !hasVisualRef.current) return;
+    controlRevisionRef.current += 1;
+    pausedRef.current = true;
+    setPaused(true);
+    flashOsd(back ? "Previous frame" : "Next frame");
+    try {
+      await invoke("frame_step", { back });
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
 
   async function changeSubDelay(next: number) {
     const bounded = Math.max(-60, Math.min(60, Math.round(next * 10) / 10));
@@ -1595,8 +1666,15 @@ export default function App() {
         const next = Math.max(0, Math.min(MAX_VOLUME, volumeRef.current + (event.code === "ArrowUp" ? 5 : -5)));
         void changeVolume(next);
         flashOsd(`Volume ${Math.round(next)}%`);
+      } else if (event.key === "," || event.key === ".") {
+        void stepFrame(event.key === ",");
       } else if (event.repeat) {
         return;
+      } else if (event.key.toLowerCase() === "j" || event.key.toLowerCase() === "k") {
+        if (!fileRef.current) return;
+        const next = audioDelayRef.current + (event.key.toLowerCase() === "j" ? -0.1 : 0.1);
+        void changeAudioDelay(next);
+        flashOsd(`Audio delay ${Math.round(next * 10) / 10}s`);
       } else if (event.key.toLowerCase() === "m") {
         flashOsd(mutedRef.current ? "Unmuted" : "Muted");
         void toggleMute();
@@ -1709,6 +1787,7 @@ export default function App() {
         }
         rememberRecent(selected);
         if (subDelayRef.current !== 0) void changeSubDelay(0);
+        if (audioDelayRef.current !== 0) void changeAudioDelay(0);
         pendingResumeRef.current = readJson<Record<string, number>>(RESUME_KEY, {})[selected] ?? null;
         lastResumeSaveRef.current = Date.now();
         accentPreloadedForRef.current = null;
@@ -1994,6 +2073,7 @@ export default function App() {
 
   async function changeVolume(nextVolume: number) {
     const bounded = Math.max(0, Math.min(MAX_VOLUME, nextVolume));
+    writeJson(VOLUME_KEY, bounded);
     const shouldUnmute = bounded > 0 && mutedRef.current;
     controlRevisionRef.current += 1;
     volumeRef.current = bounded;
@@ -2812,8 +2892,23 @@ export default function App() {
 
                 {settingsSection === "audio" && (
                   <section aria-labelledby="audio-heading">
-                    <h2 id="audio-heading">Audio equalizer</h2>
-                    <p className="settings-description">Shape the sound with a 10-band equalizer. Changes apply instantly.</p>
+                    <h2 id="audio-heading">Audio &amp; equalizer</h2>
+                    <p className="settings-description">Choose where the sound goes and shape it. Changes apply instantly.</p>
+                    <label className="output-box">
+                      <strong>Sound output</strong>
+                      <select value={audioDevice} onChange={(event) => setAudioDevice(event.currentTarget.value)}>
+                        {audioDevices.map((device) => (
+                          <option key={device.name} value={device.name}>
+                            {device.name === "auto" ? "System default" : device.description}
+                          </option>
+                        ))}
+                        {!audioDevices.some((device) => device.name === audioDevice) && (
+                          <option value={audioDevice}>
+                            {audioDevice === "auto" ? "System default" : "Not connected (using the default)"}
+                          </option>
+                        )}
+                      </select>
+                    </label>
                     <div className="about-diagnostic-row night-mode-row">
                       <div>
                         <strong>Night mode</strong>
@@ -2913,6 +3008,8 @@ export default function App() {
                       <div className="settings-detail-row"><span>A-B loop (set A, set B, clear)</span><kbd>L</kbd></div>
                       <div className="settings-detail-row"><span>Screenshot</span><kbd>C</kbd></div>
                       <div className="settings-detail-row"><span>Subtitle delay −/+ 0.1s</span><kbd>Z / X</kbd></div>
+                      <div className="settings-detail-row"><span>Audio delay −/+ 0.1s</span><kbd>J / K</kbd></div>
+                      <div className="settings-detail-row"><span>Previous / next frame</span><kbd>, / .</kbd></div>
                       <div className="settings-detail-row"><span>Play, pause, previous, next</span><kbd>Media keys</kbd></div>
                       <div className="settings-detail-row"><span>This list</span><kbd>?</kbd></div>
                     </div>
@@ -3041,6 +3138,7 @@ export default function App() {
                       <span>{formatTrackLabel(track)}</span>
                     </button>
                   ))}
+                  <DelayRow what="Sound" value={audioDelay} onChange={(next) => void changeAudioDelay(next)} />
                 </>
               )}
               {subtitleTracks.length > 0 && (
@@ -3065,13 +3163,7 @@ export default function App() {
                       <span>{formatTrackLabel(track)}</span>
                     </button>
                   ))}
-                  <div className="sub-delay-row">
-                    <span>Delay</span>
-                    <button onClick={() => void changeSubDelay(subDelay - 0.1)} aria-label="Subtitles earlier">−</button>
-                    <output>{subDelay > 0 ? "+" : ""}{subDelay.toFixed(1)}s</output>
-                    <button onClick={() => void changeSubDelay(subDelay + 0.1)} aria-label="Subtitles later">+</button>
-                    <button className="sub-delay-reset" onClick={() => void changeSubDelay(0)} disabled={subDelay === 0}>Reset</button>
-                  </div>
+                  <DelayRow what="Subtitles" value={subDelay} onChange={(next) => void changeSubDelay(next)} />
                 </>
               )}
             </div>
