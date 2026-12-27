@@ -265,6 +265,7 @@ function trapFocusInContainer(event: KeyboardEvent, container: HTMLElement | nul
 
 type Theme =
   | "nothing"
+  | "redblack"
   | "material"
   | "charcoal"
   | "glass"
@@ -288,6 +289,7 @@ const SETTINGS_SECTIONS: { id: SettingsSection; label: string }[] = [
 ];
 const THEME_OPTIONS: { value: Theme; label: string; swatch: string }[] = [
   { value: "nothing", label: "Nothing Signature", swatch: "nothing-swatch" },
+  { value: "redblack", label: "Nothing Red & Black", swatch: "redblack-swatch" },
   { value: "material", label: "Material Theme", swatch: "material-swatch" },
   { value: "charcoal", label: "Charcoal Accent", swatch: "charcoal-swatch" },
   { value: "glass", label: "Glassmorphism", swatch: "glass-swatch" },
@@ -2311,7 +2313,7 @@ export default function App() {
         )}
         {showAudioBackdrop && file && (
           <div className="audio-card">
-            <RadialSpectrum path={file} position={position} playing={!paused} speed={speed} artwork={artwork} />
+            <RadialSpectrum path={file} position={position} playing={!paused} speed={speed} artwork={artwork} red={theme === "redblack"} />
             <div className="audio-meta">
               <strong>{mediaInfo.title || title}</strong>
               {mediaInfo.artist && <span>{mediaInfo.artist}</span>}

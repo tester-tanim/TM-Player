@@ -41,7 +41,7 @@ may warn on first run because the installers are not Authenticode-signed.
 | 📱 | **Phone remote** | Optional, off by default: control playback from a phone on the same Wi-Fi with a PIN (Settings → Phone remote). |
 | 🎧 | **Audio details** | Show title, artist, album, and embedded cover art while playing audio. |
 | 🌐 | **Network stream** | Paste any link, as in VLC: video and audio files, internet radio, live streams, `.m3u` and `.pls` playlists, RTSP and RTMP, and, with the optional YouTube support, pages from YouTube and other video sites. |
-| 🎨 | **Themes** | Nothing Signature, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Saved between sessions. |
+| 🎨 | **Themes** | Nothing Signature, Nothing Red & Black, Material Theme, Charcoal Accent, Glassmorphism, Neon / Synthwave, Minimal Light, or Album-art Adaptive. Saved between sessions. |
 | 🔄 | **Auto-updates** | Checks GitHub Releases on startup and every 6 hours; install with one click from the in-app banner. |
 | 📴 | **Offline-friendly** | Local media playback does not require an internet connection. Network streams do. |
 

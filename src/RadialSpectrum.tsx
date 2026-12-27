@@ -25,10 +25,20 @@ type Props = {
   speed: number;
   /** Cover art for the middle of the ring. */
   artwork: string | null;
+  /** Draws the ring in shades of red instead of its usual colours. */
+  red: boolean;
 };
 
+const RED_RING: [number, string][] = [
+  [0, "#ff1f2d"],
+  [0.25, "#d71920"],
+  [0.5, "#8f0d14"],
+  [0.75, "#d71920"],
+  [1, "#ff1f2d"],
+];
+
 /** Circular frequency spectrum of the song that is playing. */
-export function RadialSpectrum({ path, position, playing, speed, artwork }: Props) {
+export function RadialSpectrum({ path, position, playing, speed, artwork, red }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   // The player reports its position twice a second; frames in between are estimated.
   const clockRef = useRef({ position, at: performance.now() });
@@ -78,7 +88,7 @@ export function RadialSpectrum({ path, position, playing, speed, artwork }: Prop
       first = chunk ? Math.floor(offset * chunk.fps) * BANDS : 0;
     };
 
-    const ring = new RingSpectrum(canvas);
+    const ring = new RingSpectrum(canvas, red ? { colors: RED_RING } : {});
     ring.setSource((spoke, count, seconds) => {
       if (seconds !== frameAt) {
         frameAt = seconds;
@@ -99,7 +109,7 @@ export function RadialSpectrum({ path, position, playing, speed, artwork }: Prop
       alive = false;
       ring.destroy();
     };
-  }, [path]);
+  }, [path, red]);
 
   return (
     <div className="radial-spectrum" aria-hidden="true">

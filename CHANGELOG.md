@@ -2,6 +2,10 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.10.0
+
+- **New theme, Nothing Red & Black:** pure black with red highlights, a dot grid on the welcome screen and a red audio ring. Pick it in Settings → Appearance.
+
 ## v0.9.2
 
 - **Free and open source:** TM Player now has the GPL-3.0 licence. The licence and the list of third-party software are installed with the app.
