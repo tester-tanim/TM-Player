@@ -156,6 +156,7 @@ pub struct MediaPlayer {
     last_error: Option<String>,
     eq_filter: String,
     night_mode: bool,
+    light_scaling: bool,
 }
 
 #[derive(Clone)]
@@ -382,6 +383,12 @@ fn keep_on_server(entry: String, base: &Url) -> String {
     }
 }
 
+/// True above roughly 4K at 24 fps or 1440p at 54 fps.
+fn needs_light_scaling(width: i64, height: i64, fps: f64) -> bool {
+    const MAX_PIXELS_PER_SECOND: f64 = 200_000_000.0;
+    (width * height) as f64 * fps > MAX_PIXELS_PER_SECOND
+}
+
 impl MediaPlayer {
     pub fn new(window_id: Option<i64>) -> Result<Self, libmpv::Error> {
         let mpv = Mpv::with_initializer(|init| {
@@ -404,6 +411,7 @@ impl MediaPlayer {
             eq_filter: String::new(),
             night_mode: false,
             audio_device: "auto".to_string(),
+            light_scaling: false,
         })
     }
 
@@ -634,6 +642,8 @@ impl MediaPlayer {
             Err(error) if is_property_unavailable(&error) => None,
             Err(error) => return Err(error),
         };
+        // A picture setting that fails must not stop playback.
+        let _ = self.match_scaling_to_video();
         let (has_visual, tracks) = self.inspect_tracks();
         let speed = self.mpv.get_property("speed").unwrap_or(1.0);
 
@@ -655,6 +665,30 @@ impl MediaPlayer {
             artist: self.optional_metadata("metadata/by-key/artist"),
             album: self.optional_metadata("metadata/by-key/album"),
         }))
+    }
+
+    /// mpv's default scalers are too slow for 4K at 60 fps on integrated graphics and drop half the
+    /// frames, so heavy video gets cheaper ones. Everything lighter keeps the better picture.
+    fn match_scaling_to_video(&mut self) -> Result<(), libmpv::Error> {
+        let (Ok(width), Ok(height)) = (
+            self.mpv.get_property::<i64>("video-params/w"),
+            self.mpv.get_property::<i64>("video-params/h"),
+        ) else {
+            return Ok(());
+        };
+        let fps = self.mpv.get_property::<f64>("container-fps").unwrap_or(60.0);
+        let light = needs_light_scaling(width, height, fps);
+        if light == self.light_scaling {
+            return Ok(());
+        }
+        let (cscale, dscale, precise) =
+            if light { ("bilinear", "bilinear", "no") } else { ("", "hermite", "yes") };
+        self.mpv.set_property("cscale", cscale)?;
+        self.mpv.set_property("dscale", dscale)?;
+        self.mpv.set_property("correct-downscaling", precise)?;
+        self.mpv.set_property("linear-downscaling", precise)?;
+        self.light_scaling = light;
+        Ok(())
     }
 
     fn optional_metadata(&self, property: &str) -> Option<String> {
@@ -1738,6 +1772,55 @@ mod tests {
         assert!(decoded.is_ok());
     }
 
+    #[test]
+    fn only_heavy_video_gets_light_scaling() {
+        assert!(super::needs_light_scaling(3840, 2160, 60.0));
+        assert!(super::needs_light_scaling(3840, 2160, 30.0));
+        assert!(!super::needs_light_scaling(3840, 2160, 24.0));
+        assert!(!super::needs_light_scaling(1920, 1080, 60.0));
+    }
+
+    #[test]
+    fn scaling_follows_the_open_video() {
+        let mpv = libmpv::Mpv::with_initializer(|init| {
+            init.set_property("vo", "null")?;
+            init.set_property("ao", "null")?;
+            Ok(())
+        })
+        .expect("headless mpv initializes");
+        let mut player = MediaPlayer {
+            mpv,
+            expected_entry_id: None,
+            ended: false,
+            last_error: None,
+            eq_filter: String::new(),
+            night_mode: false,
+            audio_device: "auto".to_string(),
+            light_scaling: false,
+        };
+        let options = ["cscale", "dscale", "correct-downscaling", "linear-downscaling"];
+        let read = |player: &MediaPlayer| {
+            options.map(|name| player.mpv.get_property::<String>(name).expect("option reads"))
+        };
+        let defaults = read(&player);
+        for (size, light) in [("3840x2160", true), ("640x360", false)] {
+            let source = format!("av://lavfi:color=size={size}:rate=60:duration=30");
+            player.mpv.command("loadfile", &[&source]).expect("loads generated video");
+            let width: i64 = size.split('x').next().unwrap().parse().unwrap();
+            wait_for(|| {
+                let shown = player.mpv.get_property::<i64>("video-params/w").ok()?;
+                (shown == width).then_some(())
+            });
+            player.match_scaling_to_video().expect("scaling applies");
+            assert_eq!(player.light_scaling, light);
+            if light {
+                assert_eq!(read(&player), ["bilinear", "bilinear", "no", "no"]);
+            } else {
+                assert_eq!(read(&player), defaults);
+            }
+        }
+    }
+
     /// Polls until mpv has the answer; loading takes longer on a busy machine.
     fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
         for _ in 0..100 {
@@ -1765,6 +1848,7 @@ mod tests {
             eq_filter: String::new(),
             night_mode: false,
             audio_device: "auto".to_string(),
+            light_scaling: false,
         };
         player.set_night_mode(night_mode).expect("filters apply");
         let meter = "@meter:lavfi=[astats=metadata=1:reset=1]";
@@ -1841,6 +1925,7 @@ mod tests {
             eq_filter: String::new(),
             night_mode: false,
             audio_device: "auto".to_string(),
+            light_scaling: false,
         };
         player.open(path.to_str().unwrap()).expect("opens");
         let video_tracks = wait_for(|| player.mpv.get_property::<String>("track-list/1/type").ok());
@@ -1910,6 +1995,7 @@ mod tests {
             eq_filter: String::new(),
             night_mode: false,
             audio_device: "auto".to_string(),
+            light_scaling: false,
         };
         let entry_id = player
             .load_file(

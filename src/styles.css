@@ -571,7 +571,7 @@ button { font: inherit; }
   pointer-events: none;
 }
 .control-dock.hud-visible,
-.control-dock:focus-within {
+.app-shell:not(.fullscreen) .control-dock:has(:focus-visible) {
   transform: translate(-50%, 0);
   opacity: 1;
   pointer-events: auto;
@@ -1663,6 +1663,22 @@ kbd {
   transform: translateY(-50%);
   pointer-events: none;
 }
+/* ---------- Fullscreen: the top bar floats over the video and hides with the dock ---------- */
+.app-shell.fullscreen .topbar {
+  position: absolute;
+  z-index: 6;
+  inset: 0 0 auto;
+  transition: opacity .18s ease, transform .18s ease, visibility .18s;
+}
+.app-shell.fullscreen.controls-hidden .topbar {
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(-100%);
+}
+.app-shell.fullscreen .now-playing { top: 54px; }
+.app-shell.fullscreen .osd { top: 60px; }
+.app-shell.fullscreen .update-banner { top: 54px; }
+.app-shell.fullscreen .queue-panel { top: 52px; }
 .app-shell.mini .topbar { display: none; }
 .app-shell.mini .now-playing,
 .app-shell.mini .queue-panel,

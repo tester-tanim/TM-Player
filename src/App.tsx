@@ -492,6 +492,7 @@ export default function App() {
   const [streaming, setStreaming] = useState(false);
   const appWindow = isTauri() ? getCurrentWindow() : null;
   const [isMaximized, setIsMaximized] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [queue, setQueue] = useState<string[]>([]);
   const [queueIndex, setQueueIndex] = useState(-1);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -591,7 +592,8 @@ export default function App() {
   const endedRef = useRef(ended);
   const pausedRef = useRef(paused);
   const fileRef = useRef(file);
-  const dockHoveredRef = useRef(dockHovered);
+  const holdHudRef = useRef(true);
+  const lastPointerRef = useRef({ x: -1, y: -1 });
   const streamingRef = useRef(streaming);
   const themeRef = useRef(theme);
   const accentPreloadedForRef = useRef<string | null>(null);
@@ -610,7 +612,9 @@ export default function App() {
   endedRef.current = ended;
   pausedRef.current = paused;
   fileRef.current = file;
-  dockHoveredRef.current = dockHovered;
+  // In fullscreen only mouse movement keeps the controls up: not a pause, nor a pointer resting on them.
+  const holdHud = !file || ended || Boolean(activePopover) || scrubbing || (!isFullscreen && (paused || dockHovered));
+  holdHudRef.current = holdHud;
   streamingRef.current = streaming;
   themeRef.current = theme;
   activePopoverRef.current = activePopover;
@@ -1369,7 +1373,14 @@ export default function App() {
 
     let active = true;
     let unlistenResize: (() => void) | undefined;
-    const syncMaximizedState = () => {
+    const syncWindowState = () => {
+      void appWindow.isFullscreen()
+        .then((fullscreen) => {
+          if (active) setIsFullscreen(fullscreen);
+        })
+        .catch((reason: unknown) => {
+          if (active) setError(String(reason));
+        });
       void appWindow.isMaximized()
         .then((maximized) => {
           if (active) setIsMaximized(maximized);
@@ -1379,8 +1390,8 @@ export default function App() {
         });
     };
 
-    syncMaximizedState();
-    void appWindow.onResized(syncMaximizedState)
+    syncWindowState();
+    void appWindow.onResized(syncWindowState)
       .then((unlisten) => {
         if (active) unlistenResize = unlisten;
         else unlisten();
@@ -1497,7 +1508,7 @@ export default function App() {
   }, [activePopover]);
 
   useEffect(() => {
-    if (!file || paused || ended || dockHovered || activePopover || scrubbing) {
+    if (holdHud) {
       window.clearTimeout(hudTimerRef.current);
       setHudVisible(true);
       return;
@@ -1506,7 +1517,7 @@ export default function App() {
       setHudVisible(false);
     }, HUD_HIDE_DELAY_MS);
     return () => window.clearTimeout(hudTimerRef.current);
-  }, [file, paused, ended, dockHovered, activePopover, scrubbing]);
+  }, [holdHud, file, paused, isFullscreen]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -1796,18 +1807,19 @@ export default function App() {
   function revealHud() {
     setHudVisible(true);
     window.clearTimeout(hudTimerRef.current);
-    if (
-      fileRef.current &&
-      !pausedRef.current &&
-      !endedRef.current &&
-      !dockHoveredRef.current &&
-      !activePopoverRef.current &&
-      !scrubbingRef.current
-    ) {
+    if (!holdHudRef.current) {
       hudTimerRef.current = window.setTimeout(() => {
         setHudVisible(false);
       }, HUD_HIDE_DELAY_MS);
     }
+  }
+
+  function revealHudOnMove(event: { screenX: number; screenY: number }) {
+    // Windows also reports a move when only what is under the pointer changed.
+    const last = lastPointerRef.current;
+    if (last.x === event.screenX && last.y === event.screenY) return;
+    lastPointerRef.current = { x: event.screenX, y: event.screenY };
+    revealHud();
   }
 
   function beginMediaLoad() {
@@ -2246,7 +2258,9 @@ export default function App() {
   const audioTracks = tracks.filter((track) => track.track_type === "audio");
   const subtitleTracks = tracks.filter((track) => track.track_type === "sub");
   const hasSelectableTracks = audioTracks.length > 0 || subtitleTracks.length > 0;
-  const showDock = !file || paused || ended || hudVisible || dockHovered || Boolean(activePopover) || scrubbing;
+  const showDock = holdHud || hudVisible;
+  // Full-page screens need the top bar above them, so it only floats over the video itself.
+  const floatingTopbar = isFullscreen && Boolean(file) && !settingsOpen && !libraryOpen;
   const showHelperPrompt =
     helperPromptReady && helperInstalled === false && !helperAsked &&
     !file && !mediaLoading && !settingsOpen && !streamDialogOpen && !libraryOpen;
@@ -2267,7 +2281,17 @@ export default function App() {
       : fileName(file);
 
   return (
-    <main className={`app-shell ${miniMode ? "mini" : ""}`}>
+    <main
+      className={`app-shell ${miniMode ? "mini" : ""} ${floatingTopbar ? "fullscreen" : ""} ${showDock ? "" : "controls-hidden"}`}
+      onPointerMove={revealHudOnMove}
+      onPointerDown={revealHud}
+      onMouseDown={(event) => {
+        // A clicked button would keep the focus, and Space would press it again instead of pausing.
+        if (event.target instanceof Element && event.target.closest(".topbar button, .control-dock button")) {
+          event.preventDefault();
+        }
+      }}
+    >
       <header className="topbar">
         <div className="brand-group" data-tauri-drag-region>
           <img className="brand-mark" src="/favicon.svg" alt="" draggable={false} />
@@ -2332,8 +2356,6 @@ export default function App() {
 
       <section
         className={`player-stage ${showDock ? "hud-active" : "hud-hidden"}`}
-        onPointerMove={revealHud}
-        onPointerDown={revealHud}
         onWheel={(event) => {
           if (settingsOpen || streamDialogOpen) return;
           if (event.target instanceof Element && event.target.closest(".dock-popover")) return;

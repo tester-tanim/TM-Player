@@ -5,6 +5,8 @@ Each `## vX.Y.Z` section below becomes the release notes for that version on Git
 ## v0.11.0
 
 - **Continue watching:** the welcome screen shows the last three videos you did not finish, with a progress bar and the time left. Click one to go on from where you stopped, or point at it and press × to remove it.
+- **Smoother 4K at 60 fps:** 4K video drops far fewer frames on computers with built-in graphics. AV1 files can still stutter if the graphics chip cannot decode them.
+- **Clean fullscreen:** the top bar and the control bar both hide in fullscreen, also while paused. Move the mouse to bring them back. Space now pauses after you click the fullscreen button, instead of leaving fullscreen.
 
 ## v0.10.0
 
