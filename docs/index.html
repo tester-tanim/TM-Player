@@ -93,7 +93,7 @@
       <section class="hero">
         <h1>Your videos and music, in one simple player</h1>
         <p class="lead">TM Player is a free media player for Windows. No ads and no account.</p>
-        <a class="button" data-download href="https://github.com/tester-tanim/TM-Player/releases/latest">Download for Windows</a>
+        <a class="button" data-download href="https://github.com/tester-tanim/TM-Player/releases/download/v0.10.0/TM.Player_0.10.0_x64-setup.exe">Download for Windows</a>
         <p class="note"><span data-version></span>Free · Windows 10 and 11 (64‑bit)</p>
         <p class="note"><a href="https://github.com/tester-tanim/TM-Player/releases/latest">MSI installer and checksums</a></p>
       </section>
@@ -134,7 +134,7 @@
           <p><strong>Why does Windows warn you?</strong> The installer is not code-signed yet, so Windows does not know who made it. Download TM Player only from this page or its <a href="https://github.com/tester-tanim/TM-Player/releases/latest">GitHub releases page</a>, where you can also check your file against the SHA-256 checksums.</p>
         </div>
         <p>After that, TM Player tells you when a new version is ready.</p>
-        <p class="again"><a class="button" data-download href="https://github.com/tester-tanim/TM-Player/releases/latest">Download for Windows</a></p>
+        <p class="again"><a class="button" data-download href="https://github.com/tester-tanim/TM-Player/releases/download/v0.10.0/TM.Player_0.10.0_x64-setup.exe">Download for Windows</a></p>
       </div>
     </main>
 
@@ -151,7 +151,8 @@
   </div>
 
   <script>
-    // Point the buttons straight at the newest installer. Without this they open the releases page.
+    // The buttons already link to an installer. Move them to the newest one when GitHub answers;
+    // it refuses after 60 requests an hour from one network.
     fetch("https://api.github.com/repos/tester-tanim/TM-Player/releases/latest")
       .then((response) => (response.ok ? response.json() : Promise.reject()))
       .then((release) => {
