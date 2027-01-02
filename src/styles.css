@@ -1289,6 +1289,24 @@ kbd {
   color: var(--accent-highlight);
   background: var(--accent-soft);
 }
+.continue-card { position: relative; min-width: 0; }
+.continue-card .recent-card { position: relative; width: 100%; padding-right: 34px; overflow: hidden; }
+.continue-card .queue-remove { position: absolute; top: 5px; right: 1px; }
+.continue-card:hover .queue-remove,
+.continue-card .queue-remove:focus-visible { opacity: 1; }
+.continue-card .recent-text small { letter-spacing: 0; font-variant-numeric: tabular-nums; }
+.continue-bar { position: absolute; right: 0; bottom: 0; left: 0; height: 3px; background: var(--timeline-track); }
+.continue-bar i { display: block; height: 100%; background: var(--accent); }
+.recents.after-continue { margin-top: 18px; }
+/* Both lists have to fit above the control bar. */
+@media (max-height: 690px) {
+  .welcome.has-continue { padding-bottom: 80px; }
+  .has-continue .welcome-mark { width: 48px; height: 48px; margin-bottom: 10px; }
+  .has-continue .eyebrow { display: none; }
+  .has-continue .recents { margin-top: 18px; }
+  .has-continue .welcome-hint { margin-top: 14px; }
+}
+@media (max-height: 560px) { .recents.after-continue { display: none; } }
 .recent-text { min-width: 0; display: grid; gap: 2px; }
 .recent-text strong { overflow: hidden; font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .recent-text small { color: var(--muted); font-size: 9px; letter-spacing: .08em; }

@@ -2,6 +2,10 @@
 
 Each `## vX.Y.Z` section below becomes the release notes for that version on GitHub and in the in-app update screen.
 
+## v0.11.0
+
+- **Continue watching:** the welcome screen shows the last three videos you did not finish, with a progress bar and the time left. Click one to go on from where you stopped, or point at it and press × to remove it.
+
 ## v0.10.0
 
 - **New theme, Nothing Red & Black:** pure black with red highlights, a dot grid on the welcome screen and a red audio ring. Pick it in Settings → Appearance.

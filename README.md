@@ -25,7 +25,7 @@ may warn on first run because the installers are not Authenticode-signed.
 | 📃 | **Play queue** | Open or drop several files to build a queue. Next/previous, shuffle, repeat (off, queue, or one track), auto-advance, and a queue panel to jump, remove, or add files. |
 | 📁 | **Folders and library** | Open a whole folder as a playlist, drop a folder in, or build a Library from folders you choose (searchable, filter videos/music, Play all / Shuffle). Opening a file from Explorer queues the rest of its folder. |
 | 🔖 | **Saved playlists** | Name and save the current queue, then reload it later. |
-| 🕘 | **Recents and resume** | The welcome screen lists recently played files. Local files longer than a minute resume where you stopped. |
+| 🕘 | **Recents and resume** | The welcome screen lists videos you have not finished, with the time left, and recently played files. Local files longer than a minute resume where you stopped. |
 | ⏩ | **Playback options** | Speed from 0.5× to 2×, switch audio tracks, pick subtitle tracks, fix sound that is out of sync, and step frame by frame. |
 | 🔊 | **Sound** | Choose speakers or headphones (Settings → Audio & equalizer). The volume is remembered, up to 100%. |
 | 💬 | **Subtitles** | Choose embedded subtitle tracks, load an external SRT, ASS, SSA, VTT, or SUB file, and nudge subtitle timing in 0.1 s steps. |

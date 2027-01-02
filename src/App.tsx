@@ -115,9 +115,15 @@ const HUD_HIDE_DELAY_MS = 2200;
 
 type RepeatMode = "off" | "all" | "one";
 type RecentItem = { path: string; at: number };
+/** Duration is missing for videos last watched before it was saved. */
+type UnfinishedVideo = { path: string; position: number; duration?: number };
 
 const RECENTS_KEY = "tm-player-recents";
 const RESUME_KEY = "tm-player-resume";
+const DURATIONS_KEY = "tm-player-durations";
+const MAX_CONTINUE = 3;
+/** Past this share of a video only the credits are left. */
+const FINISHED_SHARE = 0.95;
 const SHUFFLE_KEY = "tm-player-shuffle";
 const REPEAT_KEY = "tm-player-repeat";
 const MAX_RECENTS = 8;
@@ -216,6 +222,18 @@ function DelayRow({ what, value, onChange }: { what: string; value: number; onCh
 
 function isAudioPath(path: string): boolean {
   return AUDIO_EXTENSIONS_RE.test(path);
+}
+
+/** Videos stopped part-way, the last watched first. */
+function readUnfinished(): UnfinishedVideo[] {
+  const durations = readJson<Record<string, number>>(DURATIONS_KEY, {});
+  return Object.entries(readJson<Record<string, number>>(RESUME_KEY, {}))
+    .map(([path, position]) => ({ path, position, duration: durations[path] }))
+    .filter(
+      ({ path, position, duration }) =>
+        !isStreamUrl(path) && !isAudioPath(path) && (!duration || position < duration * FINISHED_SHARE),
+    )
+    .reverse();
 }
 
 function isSupportedMediaPath(path: string): boolean {
@@ -479,6 +497,7 @@ export default function App() {
   const [queueOpen, setQueueOpen] = useState(false);
   const [shuffle, setShuffle] = useState<boolean>(() => readJson(SHUFFLE_KEY, false));
   const [repeat, setRepeat] = useState<RepeatMode>(() => readJson<RepeatMode>(REPEAT_KEY, "off"));
+  const [unfinished, setUnfinished] = useState<UnfinishedVideo[]>(readUnfinished);
   const [recents, setRecents] = useState<RecentItem[]>(() => readJson<RecentItem[]>(RECENTS_KEY, []));
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
   const [updateVersion, setUpdateVersion] = useState<string | null>(null);
@@ -1187,13 +1206,25 @@ export default function App() {
     writeJson(RECENTS_KEY, []);
   }
 
-  function saveResume(path: string, seconds: number | null) {
+  function saveResume(path: string, seconds: number | null, duration?: number) {
     const map = readJson<Record<string, number>>(RESUME_KEY, {});
-    if (seconds === null) delete map[path];
-    else map[path] = Math.floor(seconds);
+    const durations = readJson<Record<string, number>>(DURATIONS_KEY, {});
+    // Removed first so that the entry moves to the end: the newest are last.
+    delete map[path];
+    if (seconds !== null) {
+      map[path] = Math.floor(seconds);
+      if (duration) durations[path] = Math.floor(duration);
+    }
     const keys = Object.keys(map);
     if (keys.length > 200) delete map[keys[0]];
+    for (const key of Object.keys(durations)) if (!(key in map)) delete durations[key];
     writeJson(RESUME_KEY, map);
+    writeJson(DURATIONS_KEY, durations);
+  }
+
+  function forgetUnfinished(path: string) {
+    saveResume(path, null);
+    setUnfinished(readUnfinished());
   }
 
   function pickNextIndex(auto: boolean): number {
@@ -1569,7 +1600,7 @@ export default function App() {
               Date.now() - lastResumeSaveRef.current > 4000
             ) {
               lastResumeSaveRef.current = Date.now();
-              saveResume(file, state.position);
+              saveResume(file, state.position, state.duration);
             }
             if (justEnded) window.setTimeout(() => onEndedRef.current(), 0);
             setDuration(state.duration ?? 0);
@@ -2221,6 +2252,11 @@ export default function App() {
     !file && !mediaLoading && !settingsOpen && !streamDialogOpen && !libraryOpen;
   helperPromptRef.current = showHelperPrompt;
 
+  const continueItems = unfinished.slice(0, MAX_CONTINUE);
+  const recentItems = recents
+    .filter((item) => !continueItems.some(({ path }) => path === item.path))
+    .slice(0, continueItems.length > 0 ? 3 : 6);
+
   const visibleSettingsSections = SETTINGS_SECTIONS.filter((section) =>
     section.label.toLowerCase().includes(settingsSearch.trim().toLowerCase()),
   );
@@ -2352,7 +2388,7 @@ export default function App() {
           />
         )}
         {!file && !mediaLoading && (
-          <div className="welcome">
+          <div className={`welcome ${continueItems.length > 0 ? "has-continue" : ""}`}>
             <div className="welcome-orbs" aria-hidden="true"><span /><span /><span /></div>
             <img className="welcome-mark" src="/favicon.svg" alt="" draggable={false} />
             <p className="eyebrow">YOUR MEDIA, YOUR WAY</p>
@@ -2372,14 +2408,47 @@ export default function App() {
                 Network stream
               </button>
             </div>
-            {recents.length > 0 && (
+            {continueItems.length > 0 && (
               <div className="recents">
+                <div className="recents-heading">
+                  <span><Icon name="play" size={12} /> Continue watching</span>
+                </div>
+                <div className="recents-grid">
+                  {continueItems.map(({ path, position: stoppedAt, duration: length }) => (
+                    <div key={path} className="continue-card">
+                      <button className="recent-card" onClick={() => void openMediaPath(path)} title={path}>
+                        <span className="recent-icon"><Icon name="play" size={15} /></span>
+                        <span className="recent-text">
+                          <strong>{displayName(path, streamNames)}</strong>
+                          <small>{length ? `${formatTime(length - stoppedAt)} left` : `Stopped at ${formatTime(stoppedAt)}`}</small>
+                        </span>
+                        {length && (
+                          <span className="continue-bar" aria-hidden="true">
+                            <i style={{ width: `${(stoppedAt / length) * 100}%` }} />
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        className="queue-remove"
+                        onClick={() => forgetUnfinished(path)}
+                        title="Remove from Continue watching"
+                        aria-label={`Remove ${displayName(path, streamNames)} from Continue watching`}
+                      >
+                        <Icon name="close" size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {recentItems.length > 0 && (
+              <div className={`recents ${continueItems.length > 0 ? "after-continue" : ""}`}>
                 <div className="recents-heading">
                   <span><Icon name="clock" size={12} /> Recently played</span>
                   <button onClick={clearRecents}>Clear</button>
                 </div>
                 <div className="recents-grid">
-                  {recents.slice(0, 6).map((item) => (
+                  {recentItems.map((item) => (
                     <button
                       key={item.path}
                       className="recent-card"
